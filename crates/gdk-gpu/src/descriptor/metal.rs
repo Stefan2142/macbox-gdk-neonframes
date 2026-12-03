@@ -2141,6 +2141,10 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         }
         View::Shader(resource, desc) | View::Unordered(resource, _, desc) => {
             let unordered = matches!(view, View::Unordered(..));
+            // A ray-tracing structure's view: shaders walk it by address.
+            if let Some(location) = super::host::structure_location(view) {
+                pages::name_holding(location, 1);
+            }
             if *resource == 0 {
                 meta.cache_sampler = true;
                 return null_view(desc.as_ref(), unordered);
