@@ -207,8 +207,49 @@ static VIEW_CACHE: [RwLock<Vec<Option<CachedMetalView>>>; VIEW_CACHE_SHARDS] =
 /// Holds only `Weak<MetalTexture>` checked via `!t.is_evicted()` and prunes
 /// dead entries when a shard grows past `PLACED_TEX_CACHE_CAP`.
 const PLACED_TEX_CACHE_CAP: usize = 2048;
-static PLACED_TEX_CACHE: [RwLock<Option<HashMap<u64, CachedMetalView>>>; VIEW_CACHE_SHARDS] =
+struct PlacedTexShard {
+    entries: HashMap<u64, CachedMetalView>,
+    prune_above: usize,
+}
+
+impl PlacedTexShard {
+    fn new() -> Self {
+        Self { entries: HashMap::new(), prune_above: PLACED_TEX_CACHE_CAP }
+    }
+
+    fn trim(&mut self, amortize: bool) {
+        if self.entries.len() <= self.prune_above {
+            return;
+        }
+        let started = crate::metal::queue::stats_timing_on().then(std::time::Instant::now);
+        self.entries.retain(|_, v| {
+            v.owner.as_ref().is_none_or(|w| w.upgrade().is_some_and(|t| !t.is_evicted()))
+        });
+        if self.entries.len() > PLACED_TEX_CACHE_CAP * 2 {
+            self.entries.clear();
+        }
+        // When most owners are still live, wait for the shard to grow before
+        // walking it again. Lookups always validate their own weak owner.
+        if amortize {
+            self.prune_above = (self.entries.len() + PLACED_TEX_CACHE_CAP / 4)
+                .clamp(PLACED_TEX_CACHE_CAP, PLACED_TEX_CACHE_CAP * 2);
+        }
+        if let Some(started) = started {
+            PLACED_SWEEPS.fetch_add(1, Ordering::Relaxed);
+            PLACED_SWEEP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+static PLACED_TEX_CACHE: [RwLock<Option<PlacedTexShard>>; VIEW_CACHE_SHARDS] =
     [const { RwLock::new(None) }; VIEW_CACHE_SHARDS];
+
+static PLACED_SWEEPS: AtomicU64 = AtomicU64::new(0);
+static PLACED_SWEEP_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn take_placed_sweeps() -> (u64, u64) {
+    (PLACED_SWEEPS.swap(0, Ordering::Relaxed), PLACED_SWEEP_NS.swap(0, Ordering::Relaxed))
+}
 
 #[inline]
 fn placed_tex_shard(key: u64) -> usize {
@@ -269,7 +310,7 @@ fn lookup_view_cache(i: u32, generation: u32, sampler: bool, frame: u64) -> Opti
 fn lookup_placed_tex_cache(key: u64, sampler: bool, frame: u64) -> Option<ResolvedCachedView> {
     let shard = &PLACED_TEX_CACHE[placed_tex_shard(key)];
     let guard = shard.read().unwrap_or_else(|e| e.into_inner());
-    let cached = guard.as_ref()?.get(&key)?;
+    let cached = guard.as_ref()?.entries.get(&key)?;
     resolve_cached_entry(cached, sampler, frame)
 }
 
@@ -283,24 +324,16 @@ fn insert_placed_tex_cache_batch(entries: &mut Vec<(u64, CachedMetalView)>) {
     while let Some(&(first_k, _)) = it.peek() {
         let s = placed_tex_shard(first_k);
         let mut guard = PLACED_TEX_CACHE[s].write().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(HashMap::new);
+        let shard = guard.get_or_insert_with(PlacedTexShard::new);
         while let Some(&(k, _)) = it.peek() {
             if placed_tex_shard(k) != s {
                 break;
             }
             let (k, cached) = it.next().unwrap();
-            map.insert(k, cached);
+            shard.entries.insert(k, cached);
         }
-        if map.len() > PLACED_TEX_CACHE_CAP {
-            map.retain(|_, v| {
-                v.owner
-                    .as_ref()
-                    .is_none_or(|w| w.upgrade().is_some_and(|t| !t.is_evicted()))
-            });
-            if map.len() > PLACED_TEX_CACHE_CAP * 2 {
-                map.clear();
-            }
-        }
+        static AMORTIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        shard.trim(*AMORTIZE.get_or_init(|| crate::switch::on("MACBOX_METAL_AMORTIZE_VIEW_PRUNE")));
     }
 }
 
@@ -2831,6 +2864,43 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_texture_shard_spaces_sweeps_and_enforces_its_limit() {
+        let view = || CachedMetalView {
+            generation: 1,
+            sampler: false,
+            entry: Entry::default(),
+            words: [0; 4],
+            stride_val: 0,
+            null_view: 0,
+            owner: None,
+            texture: None,
+            depth: None,
+        };
+        let mut shard = PlacedTexShard::new();
+        for key in 0..=PLACED_TEX_CACHE_CAP as u64 {
+            shard.entries.insert(key, view());
+        }
+        shard.trim(true);
+        let next = shard.prune_above;
+        assert!(next > shard.entries.len());
+        shard.entries.get_mut(&0).unwrap().owner = Some(Weak::new());
+        shard.trim(true);
+        assert!(shard.entries.contains_key(&0));
+        assert!(resolve_cached_entry(&shard.entries[&0], false, 1).is_none());
+        for key in shard.entries.len() as u64..=next as u64 {
+            shard.entries.insert(key, view());
+        }
+        shard.trim(true);
+        assert!(!shard.entries.contains_key(&0));
+        for key in next as u64 + 1..=2 * PLACED_TEX_CACHE_CAP as u64 + 1 {
+            shard.entries.insert(key, view());
+        }
+        shard.trim(true);
+        assert!(shard.entries.is_empty());
+        assert_eq!(shard.prune_above, PLACED_TEX_CACHE_CAP);
+    }
 
     #[cfg(macbox_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));

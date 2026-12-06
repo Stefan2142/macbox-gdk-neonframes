@@ -434,6 +434,7 @@ struct Presenting {
     failures: u32,
     /// Since the last report: frames, CPU in our call, and the first frame's time.
     frames: u64,
+    fast_verify_frames: u64,
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
@@ -540,6 +541,7 @@ impl Metal {
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
+        p.fast_verify_frames += u64::from(texture::advance_verify_mode(now));
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
             p.size = (args.width, args.height);
@@ -551,6 +553,8 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
+            let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
@@ -568,6 +572,12 @@ impl Metal {
                 wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                placed_sweeps,
+                placed_sweep_ms = format_args!("{:.3}", placed_sweep_ns as f64 / 1e6 / frames),
+                verify_frames = p.frames,
+                fast_verify_frames = p.fast_verify_frames,
+                zero_page_hits,
+                clean_plan_skips,
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
@@ -594,6 +604,7 @@ impl Metal {
                 );
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
     }
