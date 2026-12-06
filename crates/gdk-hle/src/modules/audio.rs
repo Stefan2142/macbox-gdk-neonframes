@@ -608,11 +608,7 @@ fn pump(context: Context, voice: &mut Voice) {
         let write = context.field(0, 27, 5) % size;
         let address = context.get(7) as usize + write as usize * BLOCK_BYTES;
         let written = with_heap_bytes(address as u32, BLOCK_BYTES, |out| {
-            for pair in out.as_chunks_mut::<2>().0 {
-                let sample = voice.pcm.pop_front().unwrap_or(0);
-                voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-                pair.copy_from_slice(&sample.to_le_bytes());
-            }
+            write_pcm_block(&mut voice.pcm, &mut voice.trace.peak, out);
         });
         if written.is_none() {
             return;
@@ -629,6 +625,26 @@ fn pump(context: Context, voice: &mut Voice) {
             context.set_field(1, 31, 1, 0);
         }
     }
+}
+
+/// Takes one output block from the queue, using its two contiguous runs.
+fn write_pcm_block(pcm: &mut VecDeque<i16>, peak: &mut i16, out: &mut [u8]) {
+    let samples = pcm.len().min(SAMPLES_PER_BLOCK);
+    let (front, back) = pcm.as_slices();
+    let front = &front[..samples.min(front.len())];
+    let back = &back[..samples - front.len()];
+    let (out, silence) = out.split_at_mut(samples * 2);
+    let (out_front, out_back) = out.as_chunks_mut::<2>().0.split_at_mut(front.len());
+    let mut loudest = *peak;
+    for (input, output) in [(front, out_front), (back, out_back)] {
+        for (&sample, bytes) in input.iter().zip(output) {
+            *bytes = sample.to_le_bytes();
+            loudest = loudest.max(sample.saturating_abs());
+        }
+    }
+    *peak = loudest;
+    silence.fill(0);
+    drop(pcm.drain(..samples));
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -777,6 +793,8 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("macbox XMA decoder".into())
                 .spawn(|| {
+                    #[cfg(windows)]
+                    super::apu::promote_audio_thread("xma-decoder");
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz
@@ -1160,6 +1178,120 @@ mod tests {
             }
         }
         data
+    }
+
+    #[test]
+    fn pcm_blocks_read_both_runs_and_pad_only_the_short_block() {
+        let mut pcm = VecDeque::with_capacity(SAMPLES_PER_BLOCK + 4);
+        let capacity = pcm.capacity();
+        pcm.extend((0..capacity).map(|i| i as i16));
+        drop(pcm.drain(..capacity - 2));
+        let added: Vec<_> = (0..SAMPLES_PER_BLOCK)
+            .map(|i| if i == 11 { i16::MIN } else { -(i as i16) })
+            .collect();
+        pcm.extend(&added);
+        assert_eq!(
+            (pcm.as_slices().0.len(), pcm.as_slices().1.len()),
+            (2, SAMPLES_PER_BLOCK)
+        );
+
+        let mut expected = vec![capacity as i16 - 2, capacity as i16 - 1];
+        expected.extend(added);
+        let mut peak = 0;
+        let mut bytes = [0x55; BLOCK_BYTES];
+        write_pcm_block(&mut pcm, &mut peak, &mut bytes);
+        let to_samples = |block: &[u8]| {
+            block
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&word| i16::from_le_bytes(word))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(to_samples(&bytes), expected[..SAMPLES_PER_BLOCK]);
+        assert_eq!(peak, i16::MAX);
+        assert_eq!(pcm.len(), 2);
+
+        write_pcm_block(&mut pcm, &mut peak, &mut bytes);
+        let mut tail = vec![0; SAMPLES_PER_BLOCK];
+        tail[..2].copy_from_slice(&expected[SAMPLES_PER_BLOCK..]);
+        assert_eq!(to_samples(&bytes), tail);
+        assert_eq!(peak, i16::MAX);
+        assert!(pcm.is_empty());
+    }
+
+    #[test]
+    #[ignore = "times complete XMA passes through synthetic APU rings"]
+    fn benchmark_xma_pump() {
+        const VOICES: u32 = 16;
+        const PASSES: usize = 600;
+        const RING: usize = 4 * BLOCK_BYTES;
+        let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+        let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+        let stream = silent_stream();
+        assert_eq!(
+            ApuAlloc(&mut input, &mut input_apu, stream.len() as u32, 0x800, 1),
+            S_OK
+        );
+        assert_eq!(
+            ApuAlloc(&mut output, &mut output_apu, VOICES * RING as u32, 0x100, 2),
+            S_OK
+        );
+        // SAFETY: the owned APU allocation has exactly this size.
+        unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+
+        let mut contexts = [[0u32; 16]; VOICES as usize];
+        let xma = Xma {
+            array: contexts.as_mut_ptr() as usize,
+            voices: (0..VOICES).map(|_| Mutex::new(None)).collect(),
+            occupied: vec![AtomicU64::new(0)],
+        };
+        for index in 0..VOICES {
+            let context = xma.context(index).unwrap();
+            context.set(0, 2 | 255 << 12 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27 | 3 << 12);
+            context.set(2, 32);
+            context.set(3, 32);
+            context.set(4, 32);
+            context.set(5, input_apu);
+            context.set(7, output_apu + index * RING as u32);
+            xma.enable(index);
+        }
+
+        let refilled = |rounds| {
+            for _ in 0..rounds {
+                for index in 0..VOICES {
+                    xma.advance_read(index, 4);
+                }
+                assert!(xma.pump());
+            }
+        };
+        refilled(100);
+        for i in 1..=7 {
+            let start = Instant::now();
+            refilled(PASSES);
+            let elapsed = start.elapsed();
+            for index in 0..VOICES {
+                let guard = lock(&xma.voices[index as usize]);
+                let trace = &guard.as_ref().unwrap().trace;
+                assert_eq!(trace.bad_frames, 0);
+                assert_eq!(trace.frames as usize, 100 + i * PASSES);
+                assert_eq!(trace.produced, (100 + i * PASSES) * 4 * SAMPLES_PER_BLOCK);
+            }
+            // SAFETY: the owned APU ring has this length and no decoder is
+            // running against these isolated contexts outside the test.
+            let rings =
+                unsafe { std::slice::from_raw_parts(output.cast::<u8>(), RING * VOICES as usize) };
+            assert!(rings.iter().all(|&byte| byte == 0));
+            eprintln!(
+                "xma-pump sample={i} frames={} wall_ns={}",
+                VOICES as usize * PASSES,
+                elapsed.as_nanos()
+            );
+        }
+        drop(xma);
+        ApuFree(input);
+        ApuFree(output);
     }
 
     /// A read block past the end of the ring (6 on a ring of four) is block

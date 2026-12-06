@@ -75,6 +75,12 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
+| `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power-throttling (`EXECUTION_SPEED` / EcoQoS) enabled instead of opting out at startup |
+| `MACBOX_PROCESS_PRIORITY=normal` | Keep normal Windows process priority instead of elevating to `ABOVE_NORMAL_PRIORITY_CLASS` |
+| `MACBOX_APU_ASYNC=0` | Decode `XApu` Opus commands synchronously on the caller's thread instead of the default 4-worker sharded async pool (`MACBOX_APU_WORKERS=<n>` sets worker count, up to 8) |
+| `MACBOX_DSP_ASYNC=0` | Compute `chad.dll` mono DSP convolutions synchronously on the caller's thread instead of the default dedicated async DSP worker |
+| `MACBOX_AUDIO_PRIORITY=0` | Disable `THREAD_PRIORITY_HIGHEST` and macOS Mach scheduling promotion (`THREAD_TIME_CONSTRAINT_POLICY` for the audio mixer, `THREAD_PRECEDENCE_POLICY` for APU/DSP/XMA workers; set `MACBOX_AUDIO_RT=0` to disable only the real-time policy) |
+| `MACBOX_AUDIO_DIAG=1` | Log per-2.5 s audio mixer rate (`XApuGetResultCount` Hz), Opus/DSP timings, and audio thread priority elevation status |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |

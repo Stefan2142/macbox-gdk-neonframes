@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,22 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    ThreadQos = 18,
+}
+
+/// Request to set the calling Darwin thread's QoS class and optional Mach
+/// real-time time-constraint policy (`set_thread_qos`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadQosArgs {
+    pub(crate) qos_class: u64,
+    pub(crate) relative: u64,
+    pub(crate) rt_period_ns: u64,
+    pub(crate) rt_comp_ns: u64,
+    pub(crate) rt_constraint_ns: u64,
+    pub(crate) ok: u64,
+    pub(crate) qos_rc: u64,
+    pub(crate) rt_kr: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -359,9 +375,41 @@ type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
+#[derive(Clone, Copy)]
 pub(crate) struct Bridge {
     handle: u64,
     unix_call: UnixCall,
+}
+
+static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
+/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
+/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        relative: 0,
+        rt_period_ns: if realtime { 5_333_333 } else { 0 },
+        rt_comp_ns: if realtime { 4_800_000 } else { 0 },
+        rt_constraint_ns: if realtime { 5_200_000 } else { 0 },
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
@@ -408,7 +456,9 @@ impl Bridge {
                      macbox_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let _ = SHARED.set(bridge);
+            Ok(bridge)
         }
     }
 

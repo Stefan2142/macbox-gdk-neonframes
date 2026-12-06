@@ -349,6 +349,14 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 #[cfg(windows)]
 pub use gdk_pipeline::make_dir;
 
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
+/// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
+/// Unix bridge so real-time audio threads stay on performance cores.
+#[cfg(windows)]
+pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    metal::bridge::promote_current_thread_qos(realtime)
+}
+
 #[cfg(test)]
 mod read_file_tests {
     #[test]
