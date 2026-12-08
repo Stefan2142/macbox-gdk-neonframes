@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 21;
+pub(crate) const ABI: u64 = 22;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -212,8 +212,10 @@ pub(crate) const CALL_NAMES: [&str; CALL_KINDS] = [
     "mfx_encode",
     "archive_add",
     "archive_save",
+    "res_commit_eager_main",
+    "res_commit_eager_wraps",
 ];
-pub(crate) const CALL_KINDS: usize = 16;
+pub(crate) const CALL_KINDS: usize = 18;
 /// Slow calls handed out per present at most (`BT_SLOW_OUT`).
 pub(crate) const SLOW_OUT: usize = 16;
 

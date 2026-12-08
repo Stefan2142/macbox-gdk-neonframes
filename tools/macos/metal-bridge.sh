@@ -58,6 +58,9 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -80,13 +83,16 @@ enum {
     BT_RES_COMMIT_MAIN, BT_RES_COMMIT_WRAPS, BT_RES_ADD, BT_RES_REMOVE,
     BT_WRAP, BT_WRAP_RETRY, BT_NEW_BUFFER, BT_NEW_TEXTURE, BT_NEW_HEAP,
     BT_CB_COMMIT, BT_EVENT_WAIT, BT_COMPILER_WAIT, BT_NEXT_DRAWABLE,
-    BT_MFX_ENCODE, BT_ARCHIVE_ADD, BT_ARCHIVE_SAVE, BT_COUNT
+    BT_MFX_ENCODE, BT_ARCHIVE_ADD, BT_ARCHIVE_SAVE,
+    // MACBOX_METAL_RES_EAGER's helper commits (the submit/present path's stay above).
+    BT_RES_COMMIT_EAGER_MAIN, BT_RES_COMMIT_EAGER_WRAPS, BT_COUNT
 };
 static const char *const bt_names[BT_COUNT] = {
     "res_commit_main", "res_commit_wraps", "res_add", "res_remove",
     "wrap", "wrap_retry", "new_buffer", "new_texture", "new_heap",
     "cb_commit", "event_wait", "compiler_wait", "next_drawable",
     "mfx_encode", "archive_add", "archive_save",
+    "res_commit_eager_main", "res_commit_eager_wraps",
 };
 struct btimer { _Atomic u64 n, ns, max, fn, fns, fmax; };
 static struct btimer btimers[BT_COUNT];
@@ -159,7 +165,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 21
+#define ABI 22
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -184,10 +190,161 @@ static id<MTLResidencySet> residency_churn;
 static int churn_added;
 static u64 churn_removed;
 static const char churn_key;
+// Residency variants, each off by default (all off: the code above and below
+// behaves as before).
+// MACBOX_METAL_RES_DEFER=1: an add or remove that finds `residency_lock`
+// taken (a commit in flight, 30-190 ms in streaming bursts) queues its
+// change here instead of waiting; whoever takes the lock next applies the
+// queue first, in order, so every change reaches its set before the next
+// commit, and so before any command buffer committed after it. The sets'
+// methods are not thread-safe: only the lock holder touches them.
+// MACBOX_METAL_RES_EAGER=1 (implies DEFER): a helper thread commits the
+// wraps set's new additions soon after they land, under the submit lock like
+// every other commit, but only while no submit or present holds it (and none
+// has for `MACBOX_METAL_RES_EAGER_QUIET_US`, default 2000): the wiring
+// happens in the submit worker's idle time instead of inside its next batch.
+// The main set stays on the submit path unless MACBOX_METAL_RES_EAGER_MAIN=1
+// (or PREWARM_HEAP); then the helper commits it only within
+// MACBOX_METAL_RES_EAGER_MAIN_WINDOW_US (8000) after a present. Either way a
+// present can wait behind one helper commit.
+// MACBOX_METAL_RES_PREWARM_HEAP=1 (with EAGER; implies EAGER_MAIN): when the
+// buffer heaps have less than two sections' room left, the helper makes the
+// next 256 MiB heap ahead and commits it after a present, so a later
+// make_buffer finds room and the main set does not grow (30-90 ms commits)
+// inside a batch.
+static int res_defer, res_eager, res_prewarm, res_eager_main;
+struct res_op { void *obj; int churn, add; };
+static struct res_op *res_ops;
+static size_t res_ops_n, res_ops_cap;
+static os_unfair_lock res_ops_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic size_t res_ops_pending;
+// Removed allocations whose queue reference may be the last: released by
+// `res_grave_flush` after the locks are let go, not inside a commit.
+// Flushed after submit, present and the helper let go of their locks, and
+// at the end of the release entry (no bridge lock held there).
+static void **res_grave;
+static size_t res_grave_n, res_grave_cap;
+static _Atomic size_t res_grave_count;
+static _Atomic u64 res_deferred_total;
+static _Atomic u64 res_eager_n, res_eager_ns, res_eager_max, res_eager_skipped, res_prewarmed;
+static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add)
+{
+    if (add) {
+        if (churn) {
+            [residency_churn addAllocation:allocation];
+            churn_added = 1;
+        } else {
+            [residency addAllocation:allocation];
+            residency_added = 1;
+        }
+    } else if (churn) {
+        [residency_churn removeAllocation:allocation];
+        churn_removed++;
+    } else {
+        [residency removeAllocation:allocation];
+        residency_removed++;
+    }
+}
+// Applies the queued changes, oldest first (under `residency_lock`).
+static void res_drain_locked(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_ops_pending, memory_order_acquire)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    struct res_op *ops = res_ops;
+    size_t n = res_ops_n;
+    res_ops = NULL;
+    res_ops_n = res_ops_cap = 0;
+    atomic_store_explicit(&res_ops_pending, 0, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    size_t keep = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ops[i].add) {
+            id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)ops[i].obj;
+            res_apply_locked(allocation, ops[i].churn, 1);
+        } else {
+            res_apply_locked((__bridge id<MTLAllocation>)ops[i].obj, ops[i].churn, 0);
+            ops[keep++].obj = ops[i].obj;
+        }
+    }
+    if (keep) {
+        os_unfair_lock_lock(&res_ops_lock);
+        if (res_grave_n + keep > res_grave_cap) {
+            size_t cap = res_grave_cap ? res_grave_cap : 256;
+            while (cap < res_grave_n + keep) cap *= 2;
+            void **grown = realloc(res_grave, cap * sizeof(*grown));
+            if (grown) {
+                res_grave = grown;
+                res_grave_cap = cap;
+            }
+        }
+        if (res_grave_n + keep <= res_grave_cap) {
+            for (size_t i = 0; i < keep; i++) res_grave[res_grave_n++] = ops[i].obj;
+            atomic_store_explicit(&res_grave_count, res_grave_n, memory_order_relaxed);
+            keep = 0;
+        }
+        os_unfair_lock_unlock(&res_ops_lock);
+        // No room to defer: release here, as before.
+        for (size_t i = 0; i < keep; i++) (void)(__bridge_transfer id)ops[i].obj;
+    }
+    free(ops);
+}
+// Releases the drained removals (called with no bridge lock held).
+static void res_grave_flush(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_grave_count, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    void **grave = res_grave;
+    size_t n = res_grave_n;
+    res_grave = NULL;
+    res_grave_n = res_grave_cap = 0;
+    atomic_store_explicit(&res_grave_count, 0, memory_order_relaxed);
+    os_unfair_lock_unlock(&res_ops_lock);
+    for (size_t i = 0; i < n; i++) (void)(__bridge_transfer id)grave[i];
+    free(grave);
+}
+// Queues a change (the queue holds a reference until it is applied); 0 if
+// the queue could not grow (the caller then waits for the lock).
+static int res_enqueue(id<MTLAllocation> allocation, int churn, int add)
+{
+    os_unfair_lock_lock(&res_ops_lock);
+    if (res_ops_n == res_ops_cap) {
+        size_t cap = res_ops_cap ? res_ops_cap * 2 : 1024;
+        struct res_op *grown = realloc(res_ops, cap * sizeof(*grown));
+        if (!grown) {
+            os_unfair_lock_unlock(&res_ops_lock);
+            return 0;
+        }
+        res_ops = grown;
+        res_ops_cap = cap;
+    }
+    res_ops[res_ops_n++] = (struct res_op){ (__bridge_retained void *)allocation, churn, add };
+    atomic_fetch_add_explicit(&res_ops_pending, 1, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    atomic_fetch_add_explicit(&res_deferred_total, 1, memory_order_relaxed);
+    return 1;
+}
+// DEFER's add or remove: at once if the lock is free, else queued.
+static void res_change_deferred(id<MTLAllocation> allocation, int churn, int add)
+{
+    if (os_unfair_lock_trylock(&residency_lock)) {
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add);
+        os_unfair_lock_unlock(&residency_lock);
+    } else if (!res_enqueue(allocation, churn, add)) {
+        os_unfair_lock_lock(&residency_lock);
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add);
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    // Callers may hold buf_heap_lock, tex_heap_lock or submit_lock: drained
+    // removals are released later (res_grave_flush), not here.
+}
+static void res_eager_wake(int force);
 // Commits each set with additions, or with at least `removed_min` (> 0) removals.
 static int commit_residency_locked(u64 removed_min)
 {
     int n = 0;
+    res_drain_locked();
     if (residency_added || (removed_min && residency_removed >= removed_min)) {
         u64 bt = bt_begin();
         [residency commit];
@@ -209,6 +366,11 @@ static int commit_residency_locked(u64 removed_min)
 static void leave_residency(id<MTLAllocation> allocation)
 {
     u64 bt = bt_begin();
+    if (res_defer) {
+        res_change_deferred(allocation, objc_getAssociatedObject(allocation, &churn_key) != nil, 0);
+        bt_end(BT_RES_REMOVE, bt);
+        return;
+    }
     os_unfair_lock_lock(&residency_lock);
     if (objc_getAssociatedObject(allocation, &churn_key)) {
         [residency_churn removeAllocation:allocation];
@@ -704,6 +866,7 @@ static void stats_maybe_report_locked(void)
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
     os_unfair_lock_lock(&residency_lock);
+    res_drain_locked();
     u64 res_allocs = residency.allocationCount + residency_churn.allocationCount;
     u64 res_bytes = residency.allocatedSize + residency_churn.allocatedSize;
     os_unfair_lock_unlock(&residency_lock);
@@ -712,6 +875,13 @@ static void stats_maybe_report_locked(void)
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
     bt_report(dt_ns * 1e-9);
+    if (res_defer) {
+        u64 en = atomic_exchange(&res_eager_n, 0), ens = atomic_exchange(&res_eager_ns, 0);
+        u64 emx = atomic_exchange(&res_eager_max, 0), esk = atomic_exchange(&res_eager_skipped, 0);
+        fprintf(stderr, "macbox_metal: residency/5s: deferred=%llu eager=%llu/%.2f/%.2f eager_main=%d eager_gave_up=%llu prewarmed_heaps=%llu\n",
+                atomic_exchange(&res_deferred_total, 0), en, ens * 1e-6, emx * 1e-6, res_eager_main, esk,
+                atomic_exchange(&res_prewarmed, 0));
+    }
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
@@ -890,11 +1060,24 @@ static void say_memory(const char *when)
             " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
+    // DEFER: changes still queued (not in the counts above; may run on
+    // Metal's completion thread, so no drain here).
+    if (res_defer)
+        fprintf(stderr, "macbox_metal: memory at %s: residency changes queued %zu\n", when,
+                (size_t)atomic_load(&res_ops_pending));
 }
 
 static void make_resident_in(id<MTLAllocation> allocation, int churn)
 {
     u64 bt = bt_begin();
+    if (res_defer) {
+        // Marked before the change can be queued: a later remove picks the set by it.
+        if (churn) objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        res_change_deferred(allocation, churn, 1);
+        bt_end(BT_RES_ADD, bt);
+        if (res_eager) res_eager_wake(0);
+        return;
+    }
     os_unfair_lock_lock(&residency_lock);
     if (churn) {
         [residency_churn addAllocation:allocation];
@@ -918,6 +1101,217 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
         [cb useResidencySet:residency];
         [cb useResidencySet:residency_churn];
     }
+}
+
+// EAGER's helper (see `res_defer`). `submit_released_ns`: when a submit or
+// present last let go of `submit_lock` (written only with EAGER on).
+static _Atomic u64 submit_released_ns, present_released_ns;
+static _Atomic int res_dirty, res_prewarm_needed;
+static pthread_mutex_t res_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t res_wake_cv = PTHREAD_COND_INITIALIZER;
+static u64 res_eager_debounce_us = 2000, res_eager_quiet_ns = 2000000, res_eager_main_window_ns = 8000000;
+static inline void note_submit_release(void)
+{
+    if (res_eager) atomic_store_explicit(&submit_released_ns, now_ns(), memory_order_release);
+}
+static inline void note_present_release(void)
+{
+    if (res_eager) {
+        u64 now = now_ns();
+        atomic_store_explicit(&present_released_ns, now, memory_order_relaxed);
+        atomic_store_explicit(&submit_released_ns, now, memory_order_release);
+    }
+}
+static void res_eager_wake(int force)
+{
+    if (atomic_exchange(&res_dirty, 1) == 0 || force) {
+        pthread_mutex_lock(&res_wake_mu);
+        pthread_cond_signal(&res_wake_cv);
+        pthread_mutex_unlock(&res_wake_mu);
+    }
+}
+// The helper's commit (under `submit_lock` and `residency_lock`): the wraps
+// set's additions always; the main set's (new 256 MiB heaps, 30-90 ms) only
+// when `with_main`. Timed as res_commit_eager_* and counted in the stats'
+// res_commit like the submit path's. Returns the commits made.
+static int commit_residency_eager_locked(int with_main)
+{
+    int n = 0;
+    res_drain_locked();
+    u64 t0 = now_ns();
+    if (with_main && residency_added) {
+        u64 bt = bt_begin();
+        [residency commit];
+        bt_end(BT_RES_COMMIT_EAGER_MAIN, bt);
+        residency_added = 0;
+        residency_removed = 0;
+        n++;
+    }
+    if (churn_added) {
+        u64 bt = bt_begin();
+        [residency_churn commit];
+        bt_end(BT_RES_COMMIT_EAGER_WRAPS, bt);
+        churn_added = 0;
+        churn_removed = 0;
+        n++;
+    }
+    if (n) {
+        u64 d = now_ns() - t0;
+        atomic_fetch_add_explicit(&res_eager_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&res_eager_ns, d, memory_order_relaxed);
+        bt_max(&res_eager_max, d);
+        if (stats_enabled()) {
+            // gstats is the submit path's; the helper holds submit_lock here.
+            gstats.res_commits++;
+            gstats.res_commit_ns += d;
+        }
+    }
+    return n;
+}
+static void buf_heap_prewarm(void);
+// What the helper could commit now (drains the queue first): the wraps
+// set's additions, and in `*main` the main set's.
+static int res_pending(int *main)
+{
+    os_unfair_lock_lock(&residency_lock);
+    res_drain_locked();
+    int churn = churn_added;
+    *main = residency_added;
+    os_unfair_lock_unlock(&residency_lock);
+    res_grave_flush();
+    return churn;
+}
+// Sleeps on the wake condition for up to `us`.
+static void res_eager_nap(u64 us)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    u64 ns = (u64)tv.tv_usec * 1000ull + us * 1000ull;
+    struct timespec ts = { tv.tv_sec + (time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull) };
+    pthread_mutex_lock(&res_wake_mu);
+    pthread_cond_timedwait(&res_wake_cv, &res_wake_mu, &ts);
+    pthread_mutex_unlock(&res_wake_mu);
+}
+static void *res_eager_main_loop(void *unused)
+{
+    (void)unused;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    pthread_setname_np("macbox_metal residency");
+    for (;;) {
+        pthread_mutex_lock(&res_wake_mu);
+        while (!atomic_load(&res_dirty) && !atomic_load(&res_prewarm_needed))
+            pthread_cond_wait(&res_wake_cv, &res_wake_mu);
+        pthread_mutex_unlock(&res_wake_mu);
+        // Let a burst of adds settle into one commit.
+        usleep((useconds_t)res_eager_debounce_us);
+        // Up to ~100 ms of 1 ms tries for the submit lock; a submit worker
+        // busy all along commits the additions itself, before its command
+        // buffer. Main-set additions wait for the window after a present
+        // (up to 500 ms without one, then they are left to the submit path).
+        int tries = 0, waited_present = 0;
+        for (;;) {
+            if (res_prewarm && atomic_exchange(&res_prewarm_needed, 0)) {
+                @autoreleasepool { buf_heap_prewarm(); }
+            }
+            // New additions from here on wake the helper again.
+            atomic_store(&res_dirty, 0);
+            int main_p = 0;
+            int churn_p = res_pending(&main_p);
+            main_p = main_p && res_eager_main;
+            // Loads before the clock: a release stored in between makes the
+            // difference negative (busy), never a huge unsigned value.
+            int64_t rel = (int64_t)atomic_load_explicit(&submit_released_ns, memory_order_acquire);
+            int64_t prel = (int64_t)atomic_load_explicit(&present_released_ns, memory_order_relaxed);
+            int64_t now = (int64_t)now_ns();
+            // The main set's commit only just after a present, so it has a
+            // frame before the next one (a present never committed residency
+            // before its command buffer).
+            int in_window = prel && now - prel >= 0 && now - prel < (int64_t)res_eager_main_window_ns;
+            if (!churn_p && !(main_p && in_window)) {
+                if (!main_p || waited_present)
+                    break;
+                // Only main-set additions: wait without any lock for the next
+                // present, new wraps additions or a prewarm request.
+                int woke = 0;
+                for (int w = 0; w < 500 && !woke; w++) {
+                    res_eager_nap(1000);
+                    woke = (int64_t)atomic_load_explicit(&present_released_ns, memory_order_relaxed) != prel
+                        || atomic_load(&res_dirty) || atomic_load(&res_prewarm_needed);
+                }
+                // 500 ms without a present: leave them to the submit path.
+                waited_present = !woke;
+                tries = 0;
+                continue;
+            }
+            if (now - rel >= (int64_t)res_eager_quiet_ns && pthread_mutex_trylock(&submit_lock) == 0) {
+                @autoreleasepool {
+                    os_unfair_lock_lock(&residency_lock);
+                    commit_residency_eager_locked(main_p && in_window);
+                    os_unfair_lock_unlock(&residency_lock);
+                }
+                note_submit_release();
+                pthread_mutex_unlock(&submit_lock);
+                res_grave_flush();
+                tries = 0;
+                continue;  // main-set additions left: wait for a present above
+            }
+            if (++tries >= 100) {
+                atomic_fetch_add_explicit(&res_eager_skipped, 1, memory_order_relaxed);
+                break;
+            }
+            res_eager_nap(1000);
+        }
+    }
+    return NULL;
+}
+// A switch value in [lo, hi], else `def` with a warning.
+static u64 env_u64(const char *name, u64 def, u64 lo, u64 hi)
+{
+    const char *v = getenv(name);
+    if (!v || !*v) return def;
+    char *end = NULL;
+    unsigned long long x = strtoull(v, &end, 10);
+    if (!end || *end || x < lo || x > hi) {
+        fprintf(stderr, "macbox_metal: %s=%s ignored (want %llu..%llu), using %llu\n", name, v, lo, hi, def);
+        return def;
+    }
+    return (u64)x;
+}
+static void res_variants_init(void)
+{
+    const char *v = getenv("MACBOX_METAL_RES_DEFER");
+    res_defer = v && strcmp(v, "1") == 0;
+    v = getenv("MACBOX_METAL_RES_EAGER");
+    res_eager = v && strcmp(v, "1") == 0;
+    v = getenv("MACBOX_METAL_RES_PREWARM_HEAP");
+    res_prewarm = res_eager && v && strcmp(v, "1") == 0;
+    if (res_eager) {
+        res_defer = 1;
+        v = getenv("MACBOX_METAL_RES_EAGER_MAIN");
+        // PREWARM_HEAP's heaps are main-set additions: committed by the helper.
+        res_eager_main = res_prewarm || (v && strcmp(v, "1") == 0);
+        res_eager_debounce_us = env_u64("MACBOX_METAL_RES_EAGER_US", res_eager_debounce_us, 0, 100000);
+        res_eager_quiet_ns = env_u64("MACBOX_METAL_RES_EAGER_QUIET_US", res_eager_quiet_ns / 1000, 200, 100000) * 1000ull;
+        res_eager_main_window_ns = env_u64("MACBOX_METAL_RES_EAGER_MAIN_WINDOW_US", res_eager_main_window_ns / 1000, 500, 100000) * 1000ull;
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        // It holds submit_lock while it commits: no lower priority than the submit worker.
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        if (pthread_create(&th, &attr, res_eager_main_loop, NULL) != 0) {
+            res_eager = 0;
+            res_eager_main = 0;
+            res_prewarm = 0;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    if (res_defer || res_eager || res_prewarm)
+        fprintf(stderr, "macbox_metal: residency variants: defer=%d eager=%d (debounce %llu us, quiet %llu us, main %d within %llu us of a present) prewarm_heap=%d\n",
+                res_defer, res_eager, res_eager_debounce_us, res_eager_quiet_ns / 1000, res_eager_main,
+                res_eager_main_window_ns / 1000, res_prewarm);
 }
 
 static void mfx_fg_init(void);
@@ -957,6 +1351,7 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:residency_churn];
                 }
             }
+            res_variants_init();
             init_cache(a->cache);
             os_health_init();
             mfx_fg_init();
@@ -2055,7 +2450,9 @@ static NTSTATUS present(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         stats_maybe_report_locked();
+        note_present_release();
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
@@ -2195,6 +2592,9 @@ static NTSTATUS release_handle(void *p)
                 prune_empty_tex_heaps();
         }
     }
+    // DEFER: no bridge lock is held here; this also bounds the drained
+    // removals' list between submits and presents.
+    res_grave_flush();
     return 0;
 }
 
@@ -5621,7 +6021,9 @@ static NTSTATUS submit(void *p)
             }
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
+            note_submit_release();
             pthread_mutex_unlock(&submit_lock);
+            res_grave_flush();
             return 0;
         }
         os_unfair_lock_lock(&residency_lock);
@@ -5794,7 +6196,9 @@ static NTSTATUS submit(void *p)
         u64 bt_5702 = bt_begin();
         [commands commit];
         bt_end(BT_CB_COMMIT, bt_5702);
+        note_submit_release();
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->serial = serial;
         a->ok = 1;
     }
@@ -5828,11 +6232,15 @@ static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
+// PREWARM_HEAP marks the heaps it makes ahead until their first use.
+static const char prewarm_key;
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
 {
     if (!pool || pool.count <= keep) return;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
+        // PREWARM_HEAP: a heap made ahead stays until its first use.
+        if (res_prewarm && objc_getAssociatedObject(eh, &prewarm_key)) continue;
         if (eh.usedSize == 0) {
             u64 sz = (u64)eh.allocatedSize;
             atomic_fetch_sub(cnt_p, 1);
@@ -6084,6 +6492,54 @@ static NTSTATUS make_buffer_view(void *p)
 static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
+// PREWARM_HEAP (see `res_defer`): the most room any buffer heap has left
+// (under `buf_heap_lock`).
+static NSUInteger buf_heaps_room_locked(void)
+{
+    NSUInteger best = 0;
+    for (id<MTLHeap> h in buf_heaps) {
+        NSUInteger room = [h maxAvailableSizeWithAlignment:16384];
+        if (room > best) best = room;
+    }
+    return best;
+}
+// On EAGER's helper: makes the next buffer heap while the heaps still have
+// room, made resident (committed by the helper after a present, or by the
+// next submit, before any command buffer can use it). Made outside
+// `buf_heap_lock` (a 256 MiB heap takes a while); marked so prune keeps it
+// until a buffer is placed in it.
+static void buf_heap_prewarm(void)
+{
+    os_unfair_lock_lock(&buf_heap_lock);
+    int need = buf_heaps && buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC;
+    os_unfair_lock_unlock(&buf_heap_lock);
+    if (!need) return;
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypeAutomatic;
+    hd.storageMode = MTLStorageModeShared;
+    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.size = BUF_HEAP_BYTES;
+    u64 bt = bt_begin();
+    id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+    bt_end(BT_NEW_HEAP, bt);
+    if (!h) return;
+    objc_setAssociatedObject(h, &prewarm_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    os_unfair_lock_lock(&buf_heap_lock);
+    if (buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC) {
+        // Resident before any thread can place a buffer in it (DEFER: never waits).
+        make_resident(h);
+        atomic_fetch_add(&res_bh_cnt, 1);
+        atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
+        [buf_heaps addObject:h];
+        atomic_fetch_add_explicit(&res_prewarmed, 1, memory_order_relaxed);
+        h = nil;
+    }
+    os_unfair_lock_unlock(&buf_heap_lock);
+    // Not needed after all (a make_buffer made a heap meanwhile): `h` is
+    // dropped here, never in a set.
+}
+
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
 // `flags & 1`, for overwrite-only staging/copy buffers) for backing a
 // physical-page section or staging chunk, made resident (directly or via its heap).
@@ -6113,6 +6569,8 @@ static NTSTATUS make_buffer(void *p)
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
                             pooled = 1;
+                            if (res_prewarm && objc_getAssociatedObject(h, &prewarm_key))
+                                objc_setAssociatedObject(h, &prewarm_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                             break;
                         }
                     }
@@ -6142,7 +6600,9 @@ static NTSTATUS make_buffer(void *p)
                         }
                     }
                 }
+                int prewarm = res_prewarm && pooled && buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC;
                 os_unfair_lock_unlock(&buf_heap_lock);
+                if (prewarm && !atomic_exchange(&res_prewarm_needed, 1)) res_eager_wake(1);
             }
         }
         if (pooled) {
