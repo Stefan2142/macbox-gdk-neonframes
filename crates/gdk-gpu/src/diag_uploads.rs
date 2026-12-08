@@ -17,9 +17,9 @@
 //!
 //! ```text
 //! # macbox uploads v2 start_unix=<s.micros>
-//! U <frame> <memory> <layout_size> <bytes> <min_mip>..<mips> <slices> <w>x<h> <fmt> first|re <keys> <overlap> mv=<m|-> views=<n> md=<a>..<b>|- lod=<a>..<b>|- set=<via>@-<n>|- setw=<w4>/<w5>/<w7>|- srv=<m>@-<n>|- last=<via>|- slots=<n> mds=<mask> below=<bytes>|- from=<bytes>|- chg=<in>/<out>|- up=<mask> zero=<mask> unmap=<mask> mb=<b0>,<b1>,.. hashes=<n>
+//! U <frame> <memory> <layout_size> <bytes> <min_mip>..<mips> <slices> <w>x<h> <fmt> first|re <keys> <overlap> mv=<m|-> views=<n> md=<a>..<b>|- lod=<a>..<b>|- set=<via>@-<n>|- setw=<w4>/<w5>/<w7>|- srv=<m>@-<n>|- last=<via>|- slots=<n> mds=<mask> below=<bytes>|- from=<bytes>|- chg=<in>/<out>|- up=<mask> zero=<mask> unmap=<mask> mb=<b0>,<b1>,.. hashes=<n> fol=<latest>:<held>-><held>[c]|-
 //! H <memory> <slice>.<mip>=<linear>/<tiled> ...      up to 4 per line, after their U line
-//! V <frame> <memory> <kind> md=<m> mips=<n> lod=<f>|- w=<w4>/<w5>/<w7>|- via=<via> mv=<before>-><after> up=-<n>|y|no
+//! V <frame> <memory> <kind> md=<m> mips=<n> lod=<f>|- w=<w4>/<w5>/<w7>|- via=<via> mv=<before>-><after> up=-<n>|y|no fol=<before>-><after>|- [UNHELD]
 //! # time <ms> frame <f>               about once a second (frame -> time for the 10 s windows)
 //! # dropped=<n> at frame <f>          when records were lost to a full ring (cumulative)
 //! # cap reached: ...                  once, at MACBOX_DIAG_UPLOAD_LOG_MAX_MB (512)
@@ -62,7 +62,14 @@
 //! uploaded; found all zero (skipped); all pages unmapped or unwrapped
 //! (skipped). `mb`: the bytes uploaded per mip, mip 0 first (up to 16).
 //! `hashes`: subresources in the `H` lines that follow (0 unless
-//! `MACBOX_DIAG_UPLOAD_HASH=1`; `first` only, at most 64).
+//! `MACBOX_DIAG_UPLOAD_HASH=1`; `first` only, at most 64). `fol` (with
+//! `MACBOX_TEX_FOLLOW_MIN=1`; `-` for a texture that does not follow its
+//! latest view, so always with the switch off): the latest view's
+//! MostDetailedMip as the pass found it (`-`: none yet), the level the pass
+//! found held and the one it left held (`crate::follow_mip`); `c`: a copy
+//! source's pass (every level planned, the held level unchanged). The pass
+//! planned from `min_mip`; mips from `min_mip` below the held-before level
+//! were rechecked by content.
 //!
 //! `H`: per subresource of a `first` upload, `<slice>.<mip>=` the hash of
 //! the detiled (linear) bytes written to the host texture, then of the
@@ -79,6 +86,10 @@
 //! `min_viewed_mip` before and after (`-` = none yet). `up`: whether the
 //! upload pass had uploaded this host texture, frames since its first
 //! upload record (`y`: tried before the probes saw a first upload; `no`).
+//! `fol`: a following texture's followed level before and after the
+//! event (`-` for one that does not follow). `UNHELD`: the follow switch's
+//! view check failed (a view finer than the texture holds with no upload
+//! due; `mv` then shows the held level): must never appear.
 //!
 //! Cost (probes and the log on): the timer slots
 //! `q.execute.upload.probe.record` (pool threads summed; one `BY_MEMORY`
@@ -203,6 +214,10 @@ pub(crate) mod via {
     pub(crate) const COPY: u8 = 3;
     /// Any other caller of the descriptor `entry` (tests).
     pub(crate) const OTHER: u8 = 4;
+    /// a cached descriptor entry of a texture that follows its latest
+    /// view (`MACBOX_TEX_FOLLOW_MIN`), written into a slot again (no other
+    /// cache hit makes an event).
+    pub(crate) const CACHE: u8 = 5;
     /// `texture_entry` with a description (descriptor/metal.rs `level`).
     pub(crate) const SRV: u8 = 0x10;
     /// `texture_entry` without one: the whole texture from mip 0.
@@ -224,6 +239,7 @@ pub(crate) fn via_name(v: u8) -> String {
         via::MIRROR => "mirror",
         via::COPY => return "copy_src".into(),
         via::OTHER => "other",
+        via::CACHE => "cache",
         _ => "?",
     };
     let how = match v & 0xf0 {
@@ -313,6 +329,15 @@ pub(crate) struct SubHash {
     pub(crate) tiled: u64,
 }
 
+/// a following texture's pass (`fol=`; see the module text).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Fol {
+    pub(crate) latest: u8,
+    pub(crate) before: u8,
+    pub(crate) after: u8,
+    pub(crate) copy: bool,
+}
+
 /// One uploaded texture (see the module text).
 pub(crate) struct Upload<'a> {
     pub(crate) memory: u64,
@@ -335,6 +360,8 @@ pub(crate) struct Upload<'a> {
     pub(crate) chg: Option<(u32, u32)>,
     pub(crate) mips_seen: Mips,
     pub(crate) hashes: &'a [SubHash],
+    /// `None` for a texture that does not follow its latest view.
+    pub(crate) fol: Option<Fol>,
 }
 
 /// One view-mip event (`V`).
@@ -352,6 +379,12 @@ pub(crate) struct ViewEvent {
     pub(crate) after: u8,
     /// 0: not uploaded; 1: uploaded, frame unknown; n + 2: n frames ago.
     pub(crate) up: u64,
+    /// a following texture's latest view level before and after.
+    pub(crate) fol: Option<(u8, u8)>,
+    /// the follow switch's view check failed for this view (a level
+    /// finer than its texture holds, no upload due; `before`/`after` then
+    /// hold the held level): the line ends with ` UNHELD`.
+    pub(crate) unheld: bool,
 }
 
 /// Earlier first-uploaded title ranges: start -> (end, frame).
@@ -388,7 +421,9 @@ fn encode_u(frame: u64, u: &Upload, overlap: u64, hashes: usize) -> [u64; WORDS]
     w[9] = v.set.map_or(u64::MAX, |(via, ago, _)| u64::from(via) | ago.min((1 << 56) - 1) << 8);
     w[10] = lod_word(v.lod);
     w[11] = u.below.unwrap_or(u64::MAX);
-    w[12] = hashes as u64;
+    // `fol` above the count (bit 63: none).
+    w[12] = hashes as u64
+        | u.fol.map_or(1 << 63, |f| u64::from(f.latest) << 32 | u64::from(f.before) << 40 | u64::from(f.after) << 48 | u64::from(f.copy) << 56);
     w[13] = u64::from(v.slots) | u64::from(v.mds) << 32;
     w[14] = ago_word(v.srv.map(|s| s.1));
     w
@@ -436,6 +471,8 @@ fn encode_v(frame: u64, e: &ViewEvent) -> [u64; WORDS] {
     let mut w = [0u64; WORDS];
     w[0] = KIND_V << 60 | (frame & FRAME_MASK);
     w[1] = e.memory;
+    w[7] = e.fol.map_or(u64::MAX, |(a, b)| u64::from(a) | u64::from(b) << 8);
+    w[8] = u64::from(e.unheld);
     w[2] = u64::from(e.dim) | u64::from(e.md) << 8 | u64::from(e.mips) << 16 | u64::from(e.via) << 24 | u64::from(e.before) << 32 | u64::from(e.after) << 40;
     w[3] = e.lod.map_or(u64::MAX, |l| u64::from(l.to_bits()));
     w[4] = e.up;
@@ -481,6 +518,22 @@ struct UText {
     head: String,
     mid: String,
     hashes: u64,
+    /// `fol=`'s value (the line's last field).
+    fol: String,
+}
+
+/// a `U` record's `fol=` from its count word.
+fn fol_text(w12: u64) -> String {
+    if w12 >> 63 != 0 {
+        return "-".into();
+    }
+    format!(
+        "{}:{}->{}{}",
+        mip_text(w12 >> 32),
+        mip_text(w12 >> 40),
+        mip_text(w12 >> 48),
+        if (w12 >> 56) & 1 != 0 { "c" } else { "" }
+    )
 }
 
 fn u_text(w: &[u64; WORDS]) -> UText {
@@ -524,7 +577,7 @@ fn u_text(w: &[u64; WORDS]) -> UText {
         w[13] & 0xffff_ffff,
         (w[13] >> 32) & 0xffff,
     );
-    UText { head, mid, hashes: w[12] }
+    UText { head, mid, hashes: w[12] & 0xffff_ffff, fol: fol_text(w[12]) }
 }
 
 /// A `U` record's `M` entry as the fields it adds: `setw=` (after `set=`)
@@ -567,8 +620,9 @@ fn v_line(w: &[u64; WORDS]) -> String {
         1 => "y".to_string(),
         n => format!("-{}", n - 2),
     };
+    let fol = if w[7] == u64::MAX { "-".to_string() } else { format!("{}->{}", mip_text(w[7]), mip_text(w[7] >> 8)) };
     format!(
-        "V {} {:#x} {} md={} mips={} lod={} w={} via={} mv={}->{} up={}",
+        "V {} {:#x} {} md={} mips={} lod={} w={} via={} mv={}->{} up={} fol={fol}{}",
         w[0] & FRAME_MASK,
         w[1],
         kind_name(w[2] as u8),
@@ -579,7 +633,8 @@ fn v_line(w: &[u64; WORDS]) -> String {
         via_name((w[2] >> 24) as u8),
         mip_text(w[2] >> 32),
         mip_text(w[2] >> 40),
-        up
+        up,
+        if w[8] & 1 != 0 { " UNHELD" } else { "" }
     )
 }
 
@@ -598,14 +653,14 @@ impl Lines {
             match self.pending.take() {
                 Some(u) => {
                     let (setw, rest) = m_text(w);
-                    out.push(format!("{} {setw}{}{rest} hashes={}", u.head, u.mid, u.hashes));
+                    out.push(format!("{} {setw}{}{rest} hashes={} fol={}", u.head, u.mid, u.hashes, u.fol));
                 }
                 None => out.push(format!("# M without U at {:#x}", w[1])),
             }
             return out;
         }
         if let Some(u) = self.pending.take() {
-            out.push(format!("{}{} hashes={}", u.head, u.mid, u.hashes));
+            out.push(format!("{}{} hashes={} fol={}", u.head, u.mid, u.hashes, u.fol));
         }
         match w[0] >> 60 {
             KIND_U => self.pending = Some(u_text(w)),
@@ -715,10 +770,10 @@ fn writer(file: std::fs::File) {
     );
     let _ = writeln!(
         out,
-        "# U frame memory layout_size bytes min_mip..mips slices WxH fmt first|re keys overlap(start@-frames_ago|0|-) mv= views= md= lod= set=via@-frames setw=w4/w5/w7 srv=md@-frames last= slots= mds= below= from= chg=in/out up= zero= unmap= mb=per_mip hashes="
+        "# U frame memory layout_size bytes min_mip..mips slices WxH fmt first|re keys overlap(start@-frames_ago|0|-) mv= views= md= lod= set=via@-frames setw=w4/w5/w7 srv=md@-frames last= slots= mds= below= from= chg=in/out up= zero= unmap= mb=per_mip hashes= fol=latest:held_before->held_after[c]|-"
     );
     let _ = writeln!(out, "# H memory slice.mip=linear_hash/tiled_hash ...");
-    let _ = writeln!(out, "# V frame memory kind md= mips= lod= w=w4/w5/w7 via= mv=before->after up=-frames|y|no");
+    let _ = writeln!(out, "# V frame memory kind md= mips= lod= w=w4/w5/w7 via= mv=before->after up=-frames|y|no fol=latest_before->latest_after|-");
     let (mut written, mut dropped_seen, mut capped, mut last_time) = (0u64, 0u64, false, None::<u64>);
     let mut lines = Lines::default();
     loop {
@@ -806,6 +861,7 @@ mod tests {
             chg: None,
             mips_seen,
             hashes,
+            fol: None,
         }
     }
 
@@ -830,6 +886,8 @@ mod tests {
             before: u8::MAX,
             after: 3,
             up: 0,
+            fol: None,
+            unheld: false,
         }
     }
 
@@ -841,7 +899,7 @@ mod tests {
             lines,
             ["U 6334 0x200004000 700416 663552 0..11 1 1024x1024 71 first 1 0x200000000@-5 \
               mv=0 views=3 md=0..3 lod=0..3 set=sync.placed@-12 setw=0/15/0 srv=3@-2 last=sync.placed slots=2 mds=0x9 \
-              below=655360 from=12288 chg=- up=0xb zero=0x4 unmap=0x10 mb=524288,131072,0,8192 hashes=0"]
+              below=655360 from=12288 chg=- up=0xb zero=0x4 unmap=0x10 mb=524288,131072,0,8192 hashes=0 fol=-"]
         );
         // The v1 reader's fields stay at their places.
         let p: Vec<&str> = lines[0].split(' ').collect();
@@ -860,8 +918,23 @@ mod tests {
         assert_eq!(
             text(&[encode_u(7, &u, u64::MAX, 0), encode_m(&u)]),
             ["U 7 0x200004000 700416 663552 0..11 1 1024x1024 71 re 1 - mv=- views=0 md=- lod=- set=- setw=- srv=- \
-              last=- slots=0 mds=0x0 below=- from=- chg=1/7 up=0x0 zero=0x0 unmap=0x0 mb=0 hashes=0"]
+              last=- slots=0 mds=0x0 below=- from=- chg=1/7 up=0x0 zero=0x0 unmap=0x0 mb=0 hashes=0 fol=-"]
         );
+    }
+
+    #[test]
+    fn diag_uploads_u_and_v_lines_show_the_followed_level() {
+        let mut u = upload(&[]);
+        u.fol = Some(Fol { latest: 3, before: 0, after: 3, copy: false });
+        let line = &text(&[encode_u(5, &u, 0, 0), encode_m(&u)])[0];
+        assert!(line.ends_with(" hashes=0 fol=3:0->3"), "{line}");
+        u.fol = Some(Fol { latest: u8::MAX, before: u8::MAX, after: 0, copy: true });
+        let line = &text(&[encode_u(5, &u, 0, 0), encode_m(&u)])[0];
+        assert!(line.ends_with(" hashes=0 fol=-:-->0c"), "{line}");
+        let e = ViewEvent { fol: Some((0, 3)), via: via::CACHE | via::SRV, ..view() };
+        assert_eq!(text(&[encode_v(8, &e)]), ["V 8 0x200004000 2d md=3 mips=8 lod=0 w=3/8/0 via=cache.srv mv=-->3 up=no fol=0->3"]);
+        let e = ViewEvent { unheld: true, ..e };
+        assert!(text(&[encode_v(8, &e)])[0].ends_with(" fol=0->3 UNHELD"));
     }
 
     #[test]
@@ -870,7 +943,7 @@ mod tests {
         let u = upload(&subs);
         let lines = text(&[encode_u(1, &u, 0, subs.len()), encode_m(&u), encode_h(0x1000, &subs[..4]), encode_h(0x1000, &subs[4..])]);
         assert_eq!(lines.len(), 3);
-        assert!(lines[0].starts_with("U 1 ") && lines[0].ends_with(" hashes=5"));
+        assert!(lines[0].starts_with("U 1 ") && lines[0].ends_with(" hashes=5 fol=-"));
         assert_eq!(
             lines[1],
             "H 0x1000 0.0=0000000000000abc/0000000000000001 0.1=0000000000000abd/0000000000000001 \
@@ -882,11 +955,11 @@ mod tests {
     #[test]
     fn diag_uploads_v_lines() {
         let e = view();
-        assert_eq!(text(&[encode_v(6330, &e)]), ["V 6330 0x200004000 2d md=3 mips=8 lod=0 w=3/8/0 via=sync.srv mv=-->3 up=no"]);
+        assert_eq!(text(&[encode_v(6330, &e)]), ["V 6330 0x200004000 2d md=3 mips=8 lod=0 w=3/8/0 via=sync.srv mv=-->3 up=no fol=-"]);
         let e = ViewEvent { dim: 0, md: 0, mips: 11, lod: None, words: None, via: via::MIRROR | via::DEFAULT, before: 3, after: 0, up: 2 + 40, ..e };
-        assert_eq!(text(&[encode_v(6331, &e)]), ["V 6331 0x200004000 all md=0 mips=11 lod=- w=- via=mirror.default mv=3->0 up=-40"]);
+        assert_eq!(text(&[encode_v(6331, &e)]), ["V 6331 0x200004000 all md=0 mips=11 lod=- w=- via=mirror.default mv=3->0 up=-40 fol=-"]);
         let e = ViewEvent { dim: 255, via: via::COPY, before: 0, after: 0, up: 1, ..e };
-        assert_eq!(text(&[encode_v(6332, &e)]), ["V 6332 0x200004000 copy md=0 mips=11 lod=- w=- via=copy_src mv=0->0 up=y"]);
+        assert_eq!(text(&[encode_v(6332, &e)]), ["V 6332 0x200004000 copy md=0 mips=11 lod=- w=- via=copy_src mv=0->0 up=y fol=-"]);
     }
 
     #[test]
@@ -896,7 +969,7 @@ mod tests {
         assert!(l.push(&encode_u(9, &u, 0, 0)).is_empty());
         let out = l.push(&encode_v(9, &view()));
         assert_eq!(out.len(), 2);
-        assert!(out[0].starts_with("U 9 ") && out[0].ends_with(" below=655360 hashes=0"));
+        assert!(out[0].starts_with("U 9 ") && out[0].ends_with(" below=655360 hashes=0 fol=-"));
         assert!(out[1].starts_with("V 9 "));
     }
 
@@ -906,6 +979,7 @@ mod tests {
         assert_eq!(via_name(via::OTHER | via::UAV), "other.uav");
         assert_eq!(via_name(via::MIRROR | via::PLACED), "mirror.placed");
         assert_eq!(via_name(via::COPY), "copy_src");
+        assert_eq!(via_name(via::CACHE | via::DEFAULT), "cache.default");
         assert_eq!(kind_name(10), "cubearr");
     }
 }

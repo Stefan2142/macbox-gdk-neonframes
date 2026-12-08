@@ -2867,6 +2867,19 @@ impl Recording {
         }
     }
 
+    /// mac: a copy or resolve destination that follows its latest
+    /// view with finer levels never uploaded (`MACBOX_TEX_FOLLOW_MIN`; a
+    /// plain field read for every other texture) gets every level uploaded
+    /// first, as [`Recording::fresh`] does for a source: the GPU writes
+    /// only part of it, and the rest must hold what the title wrote there,
+    /// as it does without the switch.
+    fn fresh_to(&mut self, t: &MetalTexture) {
+        if crate::metal::texture::trimmed(t) {
+            crate::follow_mip::add(crate::follow_mip::C::CopyTo, 1);
+            self.fresh(t);
+        }
+    }
+
     /// `CopyTextureRegion` on the GPU: texture to texture, buffer rows to a
     /// texture (title memory, read as the GPU runs the copy) and a texture
     /// to buffer rows (written into title memory, which the title reads
@@ -2947,6 +2960,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
@@ -2977,6 +2991,7 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
@@ -3019,6 +3034,7 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                self.fresh_to(&to);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
@@ -3050,6 +3066,7 @@ impl Recording {
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
@@ -3061,6 +3078,7 @@ impl Recording {
                         return false;
                     };
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
@@ -3174,6 +3192,7 @@ impl Recording {
         self.flush_clears_for(dst);
         self.end_pass();
         self.fresh(&from);
+        self.fresh_to(&to);
         to.gpu_wrote();
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -3705,6 +3724,57 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    /// mac: `MACBOX_TEX_FOLLOW_MIN`: a copy into a level of a
+    /// texture that follows its views with finer levels never uploaded
+    /// uploads those first (`fresh_to`), so the levels the GPU does not
+    /// write hold what the title wrote there, as without the switch.
+    #[test]
+    fn follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first() {
+        use crate::follow_mip::{self as fm, C, NONE};
+        use crate::metal::texture::{follow_slot, note_viewed_mip, test_changed, test_done, test_hashes, test_pass, trimmed};
+        let name = "follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        const RGBA8_UNORM: u32 = 28;
+        let a = test_texture(64, 64, RGBA8_UNORM, 1);
+        let b = crate::resource::test_texture_mips(64, 64, RGBA8_UNORM, 0, 4);
+        let (mem, desc) = texture_memory(b).expect("title memory");
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        // SAFETY: B's own memory, `size` bytes; nothing reads it yet.
+        for (i, x) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+            *x = ((i.wrapping_mul(29) ^ (i >> 3)) | 1) as u8;
+        }
+        let bt = crate::metal::texture::texture(b).expect("texture");
+        assert!(crate::metal::texture::follows(&bt));
+        note_viewed_mip(&bt, 3, crate::follow_mip::Path::Srv);
+        follow_slot(&bt, NONE, 3, crate::diag_uploads::via::OTHER);
+        assert_eq!(test_pass(&bt, 1), [3]);
+        assert!(trimmed(&bt), "mips 0-2 never uploaded");
+        let (copy_to, before) = (fm::get(C::CopyTo), test_hashes(&bt));
+        let mip3 = CopyLocation {
+            resource: b,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 3, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&mip3, [0; 3], &CopyLocation::whole(a), Some([0, 0, 0, 8, 8, 1])));
+        assert_eq!(fm::get(C::CopyTo), copy_to + 1);
+        assert_eq!(test_changed(&bt, &before), [0, 1, 2], "mips 0-2 went up before the GPU wrote mip 3");
+        assert!(!trimmed(&bt), "GPU-written now");
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        test_done(&bt);
+        fm::force(None);
     }
 
     #[cfg(macbox_dxc_metal)]

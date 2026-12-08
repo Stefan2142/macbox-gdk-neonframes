@@ -461,6 +461,9 @@ struct Presenting {
     /// before the first, read as zeros).
     up: Option<[u64; crate::diag_time::UPLOAD_COUNTS]>,
     evict: [u64; 4],
+    /// mac: the `MACBOX_TEX_FOLLOW_MIN` counters at the last present
+    /// (`fol=`, `crate::follow_mip`).
+    fol: Option<[u64; crate::follow_mip::COUNTS]>,
     /// mac: the diag timers as read at the last present and at the last
     /// 5-second line (`crate::diag_time`).
     timers_frame: crate::diag_time::Snap,
@@ -606,6 +609,11 @@ impl Metal {
             // The frame's new textures' leads (taken at every present).
             (up, p.up.replace(up).unwrap_or([0; crate::diag_time::UPLOAD_COUNTS]), evict, std::mem::replace(&mut p.evict, evict), texture::take_leads())
         });
+        // mac: `fol=`'s counters, likewise (`fol=off` without the switch).
+        let fol = queue::stats_timing_on().then(|| {
+            let now = crate::follow_mip::sums();
+            (now, p.fol.replace(now).unwrap_or([0; crate::follow_mip::COUNTS]))
+        });
         // mac: the gap tracker's records since the last present, and the
         // gaps that ended in this frame (every present, so the
         // 5-second sums see them all).
@@ -680,6 +688,7 @@ impl Metal {
                 let (up, evict) = counts.map_or_else(Default::default, |(up, up0, evict, evict0, lead)| {
                     (crate::diag_time::upload_text(&up, &up0, lead.as_deref()), crate::diag_time::evict_text(&evict, &evict0))
                 });
+                let fol = fol.map_or_else(String::new, |(now, before)| crate::follow_mip::text(&now, &before, crate::follow_mip::on()));
                 tracing::info!(
                     frame,
                     frame_ms = format_args!("{frame_ms:.0}"),
@@ -697,6 +706,7 @@ impl Metal {
                     timers = %timers,
                     up = %up,
                     evict = %evict,
+                    fol = %fol,
                     bridge = %bridge,
                     gaps = %gaps,
                     maps = %maps,
@@ -772,6 +782,7 @@ impl Metal {
                     frame,
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
+                    fol = %crate::follow_mip::take_window_text(),
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );

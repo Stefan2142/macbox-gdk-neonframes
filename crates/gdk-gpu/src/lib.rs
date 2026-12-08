@@ -72,6 +72,9 @@ pub mod diag_maps;
 // mac: the per-texture upload record (`MACBOX_DIAG_UPLOAD_LOG`, with
 // `MACBOX_DIAG_UPLOAD_PROBES`).
 mod diag_uploads;
+// mac: `MACBOX_TEX_FOLLOW_MIN`, uploads and write watches that follow
+// a texture's latest view; its rules are plain functions, tested everywhere.
+mod follow_mip;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
