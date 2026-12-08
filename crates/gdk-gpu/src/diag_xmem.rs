@@ -13,7 +13,10 @@
 //!   its range over the window's calls; `own`: the title's own memory
 //!   (gdk-hle `title_used`: committed private pages of its XMem
 //!   reservations, its XMem heap blocks and physical pages), likewise;
-//!   `walk`: the longest walk of its reservations in the window.
+//!   `walk`: the longest walk of its reservations in the window. The own
+//!   figure is counted and walked only with `MACBOX_XMEM_WS_TITLE_ONLY=1`
+//!   or `MACBOX_XMEM_WS_WALK=1` (else `own=-` and no walk on the title's
+//!   thread).
 //! - `told`: which of the two `title_used` carried (`MACBOX_XMEM_WS_TITLE_ONLY`).
 //! - `tr`, `tools`, `vq`: `XMemTransferMemory`, `XMemIsToolsMemAvailable`
 //!   and `XMemVirtualQuery` calls in the window.

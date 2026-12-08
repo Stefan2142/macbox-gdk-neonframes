@@ -653,6 +653,26 @@ pub(crate) fn note_remade(gw: bool) {
     EVICTED[12].fetch_add(u64::from(gw), Ordering::Relaxed);
 }
 
+/// mac: the texture pass's two TEXTURES walks took `ticks` (timers on).
+pub(crate) fn note_evict_scan(ticks: u64) {
+    if ticks != 0 {
+        EVICTED[17].fetch_add(ticks, Ordering::Relaxed);
+        EVICTED[18].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// mac: candidates a capped pass left for the next frame's pass.
+pub(crate) fn note_evict_rest(left: u64) {
+    EVICTED[19].store(left, Ordering::Relaxed);
+}
+
+/// mac: a texture pass `MACBOX_EVICT_MAX_PER_PASS` cut short
+/// (`capped`), or one it let run whole past the safety margin.
+pub(crate) fn note_evict_cap(capped: bool, fallback: bool) {
+    EVICTED[15].fetch_add(u64::from(capped), Ordering::Relaxed);
+    EVICTED[16].fetch_add(u64::from(fallback), Ordering::Relaxed);
+}
+
 /// mac: [`EVICTED`] as it stands.
 pub(crate) fn evict_sums() -> [u64; crate::diag_time::EVICT_COUNTS] {
     EVICTED.each_ref().map(|c| c.load(Ordering::Relaxed))
@@ -668,7 +688,8 @@ fn evict_cold_spans(frame: u64) {
     let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpans);
     const OWNED_BYTES_LIMIT: u64 = 64 << 20;
     const OWNED_COUNT_LIMIT: usize = 32;
-    const MAX_EVICT: usize = 256;
+    // mac: `MACBOX_EVICT_SPANS_MAX_PER_PASS` (unset: 256 as before).
+    let max_evict: usize = crate::mem_caps::caps().spans_max;
     let candidates = {
         let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpansSelect);
         let asked = dt::now();
@@ -686,7 +707,16 @@ fn evict_cold_spans(frame: u64) {
         let _pick = dt::scope(Slot::MemEvictSpansSelectPick);
         let owned_cnt = snap.iter().filter(|x| x.2).count();
         let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+        if max_evict == crate::mem_caps::SPANS_PER_PASS {
+            select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, max_evict)
+        } else {
+            // mac: every candidate, then this pass's `max_evict` of
+            // them from a cursor that moves on each pass, so a short pass does
+            // not check the same lowest-addressed (mostly live) spans forever.
+            static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let all = select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, usize::MAX);
+            crate::mem_caps::rotate(&all, CURSOR.fetch_add(max_evict, Ordering::Relaxed), max_evict)
+        }
     };
     if candidates.is_empty() {
         return;
@@ -1514,7 +1544,7 @@ static GRAVE: Mutex<VecDeque<(u64, Gone)>> = Mutex::new(VecDeque::new());
 /// What [`GRAVE`] keeps: a Metal object (and its kind, for `reap=`), or
 /// memory of ours to free.
 enum Gone {
-    Object(super::Handle, Kind),
+    Object(super::Handle, Kind, u64),
     Memory(usize),
 }
 
@@ -1537,7 +1567,43 @@ pub(crate) enum Kind {
 /// and age since the 5-second line took them.
 static REAP_N: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
 static REAP_TICKS: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
-static REAP_MISC: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REAP_MISC: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// mac: bytes in [`GRAVE`] by kind (what its burier said the
+/// object holds: a texture's `est_bytes`, a buffer's length, a wrap's
+/// length; views, pipelines and freed memory of ours 0).
+static GRAVE_BYTES: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
+/// mac: what the protections hold back (bytes): the release
+/// queue's due items a capped drain left (0), residency removals applied
+/// or queued but not committed (1, from the bridge at each present), what a
+/// capped eviction left over the hard budget (2).
+static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// mac: residency removals not committed yet (bytes; each present).
+pub(crate) fn note_pending_removals(bytes: u64) {
+    HELD[1].store(bytes, Ordering::Relaxed);
+}
+
+/// mac: bytes a capped eviction left over the hard budget.
+pub(crate) fn note_evict_over(bytes: u64) {
+    HELD[2].store(bytes, Ordering::Relaxed);
+}
+
+/// mac: everything the protections hold back (`MACBOX_HELD_LIMIT_MIB`'s measure).
+pub(crate) fn held_bytes() -> u64 {
+    HELD.iter().map(|h| h.load(Ordering::Relaxed)).sum()
+}
+
+/// mac: what the protections hold back outside the bridge (handed to
+/// it with each present for the lazy removal's share of the limit).
+pub(crate) fn held_outside_bridge() -> u64 {
+    HELD[0].load(Ordering::Relaxed) + HELD[2].load(Ordering::Relaxed)
+}
+
+/// mac: the release queue's bytes and the pending removals, which the
+/// eviction budget counts as still held while a protection is on.
+pub(crate) fn queued_bytes() -> u64 {
+    GRAVE_BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum::<u64>() + HELD[1].load(Ordering::Relaxed)
+}
 static REAP_GAUGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static REAP_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1554,6 +1620,12 @@ pub(crate) fn reap_counts(window: bool) -> crate::diag_mem::Reap {
         depth: load(&REAP_GAUGE[0]),
         age: load(&REAP_GAUGE[1]),
         lag: load(&REAP_GAUGE[2]),
+        capped: load(&REAP_MISC[3]),
+        fallbacks: [load(&REAP_MISC[4]), load(&REAP_MISC[5]), load(&REAP_MISC[6])],
+        qbytes: GRAVE_BYTES.each_ref().map(load),
+        carry: load(&HELD[0]),
+        held: held_bytes(),
+        limit: crate::mem_caps::caps().held_limit,
     };
     if window {
         r.depth = REAP_MAX[0].swap(0, Ordering::Relaxed);
@@ -1567,31 +1639,37 @@ const GRAVE_FRAMES: u64 = 4;
 
 /// Releases `handle` once no list may still name it ([`GRAVE`]).
 pub(crate) fn bury(handle: super::Handle) {
-    bury_as(handle, Kind::Other);
+    bury_as(handle, Kind::Other, 0);
 }
 
-/// [`bury`] for an object of kind `kind` (counted by kind when released).
-pub(crate) fn bury_as(handle: super::Handle, kind: Kind) {
+/// [`bury`] for an object of kind `kind` holding `bytes` (counted by kind).
+pub(crate) fn bury_as(handle: super::Handle, kind: Kind, bytes: u64) {
     // Named by a recorded segment or in-flight submission: released once none does.
     {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
         if state.counts.contains_key(&handle) {
-            state.buried.insert(handle, kind);
+            state.buried.insert(handle, (kind, bytes));
             return;
         }
     }
-    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Object(handle, kind)));
+    to_grave(crate::frame::current(), handle, kind, bytes);
+}
+
+/// Queues an object in [`GRAVE`], counting its bytes.
+fn to_grave(frame: u64, handle: super::Handle, kind: Kind, bytes: u64) {
+    GRAVE_BYTES[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, Gone::Object(handle, kind, bytes)));
 }
 
 /// Releases a texture buffer view over title memory once no list may still name it.
 pub(crate) fn bury_view(handle: super::Handle) {
-    bury_as(handle, Kind::View);
+    bury_as(handle, Kind::View, 0);
 }
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    bury_as(w.handle, Kind::Wrap);
+    bury_as(w.handle, Kind::Wrap, w.len as u64);
 }
 
 /// Frees memory of ours at `at` (a `VirtualAlloc`) once no list may still
@@ -1606,7 +1684,7 @@ pub(crate) fn bury_memory(at: *mut u8) {
 #[derive(Default)]
 struct PinState {
     counts: std::collections::HashMap<super::Handle, u32>,
-    buried: std::collections::HashMap<super::Handle, Kind>,
+    buried: std::collections::HashMap<super::Handle, (Kind, u64)>,
 }
 
 static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
@@ -1660,8 +1738,8 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
                 *n -= 1;
                 if *n == 0 {
                     state.counts.remove(&h);
-                    if let Some(kind) = state.buried.remove(&h) {
-                        to_grave.push((h, kind));
+                    if let Some(entry) = state.buried.remove(&h) {
+                        to_grave.push((h, entry));
                     }
                 }
             }
@@ -1671,9 +1749,8 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
         return;
     }
     let frame = crate::frame::current();
-    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-    for (h, kind) in to_grave {
-        grave.push_back((frame, Gone::Object(h, kind)));
+    for (h, (kind, bytes)) in to_grave {
+        self::to_grave(frame, h, kind, bytes);
     }
 }
 
@@ -1796,12 +1873,21 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
+    reap_with(crate::mem_caps::caps(), frame, last_serial);
+}
+
+/// [`reap`] under the switches `caps` (tests give their own).
+fn reap_with(caps: &crate::mem_caps::Caps, frame: u64, last_serial: u64) {
     let _t = crate::diag_time::scope(crate::diag_time::Slot::Reap);
-    if frame.is_multiple_of(30) && frame > 0 {
-        {
-            let _t = crate::diag_time::scope(crate::diag_time::Slot::ReapEvictTextures);
-            super::texture::evict_unused(frame);
-        }
+    // Every 30th frame both evictions, as before; mac: with
+    // `MACBOX_EVICT_MAX_PER_PASS`, also the texture pass on the frame after a
+    // capped one (`crate::mem_caps::evictions_due`).
+    let (textures, spans) = crate::mem_caps::evictions_due(caps, frame, super::texture::evict_again);
+    if textures {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::ReapEvictTextures);
+        super::texture::evict_unused(frame);
+    }
+    if spans {
         evict_cold_spans(frame);
     }
     let Some(m) = super::metal() else { return };
@@ -1827,10 +1913,25 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         REAP_GAUGE[2].store(frame.saturating_sub(finished), Ordering::Relaxed);
         REAP_MAX[0].fetch_max(depth, Ordering::Relaxed);
         REAP_MAX[1].fetch_max(age, Ordering::Relaxed);
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
+        // mac: `MACBOX_REAP_MAX_PER_FRAME` (off: no limit, every
+        // due item as before; on: at most that many, oldest first, the rest
+        // carried; everything due past the high-water mark or age limit).
+        // The carry never passes what `MACBOX_HELD_LIMIT_MIB` leaves after
+        // the bytes held elsewhere (`crate::mem_caps::drain`).
+        let other = HELD[1].load(Ordering::Relaxed) + HELD[2].load(Ordering::Relaxed);
+        let bytes = |g: &Gone| match g {
+            Gone::Object(_, _, b) => *b,
+            Gone::Memory(_) => 0,
+        };
+        let (left, fallback, carry) = crate::mem_caps::drain(caps, &mut grave, finished, GRAVE_FRAMES, other, bytes, &mut popped);
+        if caps.reap_max != 0 {
+            if left {
+                REAP_MISC[3].fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(f) = fallback {
+                REAP_MISC[4 + f as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            HELD[0].store(carry, Ordering::Relaxed);
         }
     }
     if popped.is_empty() {
@@ -1842,7 +1943,10 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     let mut memories = Vec::new();
     for item in popped {
         match item {
-            Gone::Object(h, kind) => objects.push((h, kind)),
+            Gone::Object(h, kind, bytes) => {
+                GRAVE_BYTES[kind as usize].fetch_sub(bytes, Ordering::Relaxed);
+                objects.push((h, kind, bytes));
+            }
             Gone::Memory(at) => memories.push(at),
         }
     }
@@ -1852,9 +1956,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
         let before = objects.len();
-        objects.retain(|&(h, kind)| {
+        objects.retain(|&(h, kind, bytes)| {
             if state.counts.contains_key(&h) {
-                state.buried.insert(h, kind);
+                state.buried.insert(h, (kind, bytes));
                 false
             } else {
                 true
@@ -1870,7 +1974,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     let mut n = [0u64; crate::diag_mem::KINDS];
     let mut ticks = [0u64; crate::diag_mem::KINDS];
     let mut t0 = if timed { crate::diag_time::now() } else { 0 };
-    for (handle, kind) in objects {
+    for (handle, kind, _) in objects {
         m.release(handle);
         n[kind as usize] += 1;
         if timed {
@@ -2516,6 +2620,49 @@ mod tests {
             assert!(c.sets[set_idx][1].lookup(c.stamp, 0x1020_0800, 0x1020_0900).is_none());
         });
         drop(g2);
+    }
+
+    #[test]
+    fn reap_with_a_cap_releases_due_objects_oldest_first_and_carries_the_rest() {
+        let name = "reap_with_a_cap_releases_due_objects_oldest_first_and_carries_the_rest";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let off = crate::mem_caps::Caps::from(|_| None);
+        let capped = crate::mem_caps::Caps::from(|n| (n == "MACBOX_REAP_MAX_PER_FRAME").then(|| "3".to_string()));
+        // Frames far past anything queued (and not a 30th frame): first drain what is due, uncapped.
+        let f0 = 30 * 1_000_000 + 1;
+        reap_with(&off, f0, 0);
+        let ours = |grave: &VecDeque<(u64, Gone)>| -> Vec<super::super::Handle> {
+            grave.iter().filter_map(|(at, g)| match g {
+                Gone::Object(h, _, _) if *at == f0 => Some(*h),
+                _ => None,
+            }).collect()
+        };
+        let handles: Vec<super::super::Handle> = (0..10).map(|_| m.new_buffer(4096).expect("buffer").handle).collect();
+        let (n0, capped0, bytes0) = (
+            REAP_N[Kind::Buffer as usize].load(Ordering::Relaxed),
+            REAP_MISC[3].load(Ordering::Relaxed),
+            GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed),
+        );
+        for &h in &handles {
+            to_grave(f0, h, Kind::Buffer, 4096);
+        }
+        assert_eq!(GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed), bytes0 + 10 * 4096);
+        // Not due before f0 + 4, capped or not.
+        reap_with(&capped, f0 + 3, 0);
+        assert_eq!(ours(&GRAVE.lock().unwrap()), handles);
+        // Then three a frame, oldest first, the rest carried in order.
+        for (step, frame) in (f0 + 4..f0 + 8).enumerate() {
+            reap_with(&capped, frame, 0);
+            let left = 10usize.saturating_sub(3 * (step + 1));
+            assert_eq!(ours(&GRAVE.lock().unwrap()), handles[10 - left..].to_vec(), "frame {frame}");
+            assert_eq!(HELD[0].load(Ordering::Relaxed), left as u64 * 4096, "carried bytes at frame {frame}");
+        }
+        assert_eq!(REAP_N[Kind::Buffer as usize].load(Ordering::Relaxed), n0 + 10);
+        assert_eq!(REAP_MISC[3].load(Ordering::Relaxed), capped0 + 3, "three drains left due objects behind");
+        assert_eq!(GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed), bytes0);
     }
 
     #[test]

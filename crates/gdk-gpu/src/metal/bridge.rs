@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 24;
+pub(crate) const ABI: u64 = 26;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -235,11 +235,15 @@ pub(crate) struct PresentArgs {
     pub(crate) res_n: u64,
     pub(crate) res: [[u64; 6]; crate::diag_mem::REC_OUT],
     /// Per path since start: commits, adds, removes, their bytes, ns,
-    /// removal-only commits.
+    /// removal-only commits, removals carried by commits with additions,
+    /// ns of the removal-only commits.
     pub(crate) res_tot: [[u64; crate::diag_mem::TOT]; crate::diag_mem::PATHS],
     /// Removals applied but not committed: count, bytes; then 4 words for
     /// `MACBOX_RES_REMOVE_LAZY` (zero without it).
     pub(crate) lazy: [u64; 6],
+    /// In: the bytes the protections hold back outside the
+    /// bridge (`MACBOX_HELD_LIMIT_MIB` is shared with its pending removals).
+    pub(crate) held: u64,
 }
 
 /// mac: the slots of [`PresentArgs::ph`], in order.

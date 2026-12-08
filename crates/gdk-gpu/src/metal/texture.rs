@@ -230,12 +230,12 @@ impl Drop for MetalTexture {
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
-                    super::memory::bury_as(v.handle, super::memory::Kind::View);
+                    super::memory::bury_as(v.handle, super::memory::Kind::View, 0);
                 }
             }
         }
         if self.handle != 0 {
-            super::memory::bury_as(self.handle, super::memory::Kind::Texture);
+            super::memory::bury_as(self.handle, super::memory::Kind::Texture, self.est_bytes);
         }
     }
 }
@@ -251,6 +251,24 @@ static TEXTURES: [RwLock<Option<TextureShardMap>>; TEXTURE_SHARDS] = [const { Rw
 /// GPU had written the texture (timers on), for `evict=`'s `remade=`.
 type RecentEvicted = HashMap<(MemoryKey, u64), (u64, bool)>;
 static RECENT_EVICTED: Mutex<Option<RecentEvicted>> = Mutex::new(None);
+
+/// mac: set when a `MACBOX_EVICT_MAX_PER_PASS` pass stopped at
+/// its cap above the hard budget: the next frame's `reap` runs another.
+static EVICT_AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// mac: what a capped pass left for the next frame's pass.
+struct EvictRest {
+    frame: u64,
+    live: u64,
+    unused: u64,
+    cands: Vec<(u64, (MemoryKey, u64), usize, u64)>,
+}
+static EVICT_REST: Mutex<Option<EvictRest>> = Mutex::new(None);
+
+/// mac: whether a capped pass asked for another (and clears it).
+pub(crate) fn evict_again() -> bool {
+    EVICT_AGAIN.load(Ordering::Relaxed) && EVICT_AGAIN.swap(false, Ordering::Relaxed)
+}
 
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
@@ -333,7 +351,18 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     // mac: the eviction's steps as timer slots (`reap.evict_textures.*`).
     use crate::diag_time::{self as dt, Slot};
-    let (live_b, unused_b, mut cands) = {
+    // mac: the next-frame pass after a capped one takes up the
+    // candidates and budget that pass left instead of scanning TEXTURES twice
+    // again (each pick is checked again under its shard's lock below).
+    let rest = if crate::mem_caps::caps().evict_max != 0 {
+        EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|r| r.frame + 1 >= frame)
+    } else {
+        None
+    };
+    let scan_t0 = dt::now();
+    let (live_b, unused_b, mut cands) = if let Some(rest) = rest {
+        (rest.live, rest.unused, rest.cands)
+    } else {
         let (mut lb, mut ub) = (0u64, 0u64);
         let scan = dt::scope(Slot::ReapEvictTexturesScan);
         for shard in &TEXTURES {
@@ -371,14 +400,29 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        // mac: the two walks' cost, for `evict=`'s `scan=` (timers on).
+        super::memory::note_evict_scan(dt::now().saturating_sub(scan_t0));
         (lb, ub, cands)
     };
+    // mac: while a protection holds memory back, the release
+    // queue's bytes and the residency removals not committed yet count as
+    // still held (live): they are memory the title's textures no longer use.
+    let caps = crate::mem_caps::caps();
+    let scanned_live = live_b;
+    let live_b = if caps.protecting() { live_b + super::memory::queued_bytes() } else { live_b };
     let over_hard = live_b + unused_b > hard_high;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
     let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
     // Spread normal LRU trimming across calls so releasing thousands of cold
     // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
-    let max_evict = if over_hard { usize::MAX } else { 256 };
+    // mac: `MACBOX_EVICT_MAX_PER_PASS` (off: exactly the line
+    // above's 256 / unbounded; on: at most its value unless far over the hard
+    // budget, `crate::mem_caps::evict_limit`).
+    let (max_evict, evict_fallback) = if caps.evict_max == 0 {
+        (if over_hard { usize::MAX } else { 256 }, false)
+    } else {
+        crate::mem_caps::evict_limit(caps, over_hard, live_b + unused_b, hard_high, super::memory::held_bytes())
+    };
     if !cands.is_empty() {
         let n_cands = cands.len() as u64;
         let sort = dt::scope(Slot::ReapEvictTexturesSort);
@@ -391,7 +435,8 @@ pub(crate) fn evict_unused(frame: u64) {
         let diag = dt::on();
         let mut written = (0u64, 0u64);
         let mut recent: Vec<((MemoryKey, u64), bool)> = Vec::new();
-        for (_, k, mem, sz) in cands {
+        let mut picked = 0;
+        for &(_, k, mem, sz) in &cands {
             if to_evict.len() >= max_evict
                 || rem_unused <= unused_floor
                 || (rem_unused <= unused_low && live_b + rem_unused <= total_high)
@@ -400,6 +445,25 @@ pub(crate) fn evict_unused(frame: u64) {
             }
             rem_unused = rem_unused.saturating_sub(sz);
             to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
+            picked += 1;
+        }
+        // mac: stopped at the cap with candidates left above the
+        // hard budget: another pass next frame (never with the switch off),
+        // from where this one stopped.
+        let capped = caps.evict_max != 0 && to_evict.len() >= max_evict && (to_evict.len() as u64) < n_cands;
+        if capped && over_hard {
+            let left = cands.split_off(picked);
+            super::memory::note_evict_rest(left.len() as u64);
+            // What it leaves over the hard budget counts against the shared limit.
+            super::memory::note_evict_over((live_b + rem_unused).saturating_sub(hard_high));
+            *EVICT_REST.lock().unwrap_or_else(|e| e.into_inner()) = Some(EvictRest { frame, live: scanned_live, unused: rem_unused, cands: left });
+            EVICT_AGAIN.store(true, Ordering::Relaxed);
+        } else if caps.evict_max != 0 {
+            super::memory::note_evict_rest(0);
+            super::memory::note_evict_over(0);
+        }
+        if caps.evict_max != 0 {
+            super::memory::note_evict_cap(capped, evict_fallback);
         }
         to_evict.sort_unstable_by_key(|&(s, _, _)| s);
         drop(sort);
@@ -465,7 +529,8 @@ pub(crate) fn evict_unused(frame: u64) {
             }
             let bytes = evicted.iter().map(|t| t.est_bytes).sum();
             let trk = evicted.iter().filter(|t| t.tracked_state.load(Ordering::Relaxed) == 1).count() as u64;
-            super::memory::note_evict_pass(bytes, over_hard, live_b, unused_b, trk);
+            // `full`: a pass with no bound on its size (above the hard budget, cap off or past its limit).
+            super::memory::note_evict_pass(bytes, max_evict == usize::MAX, live_b, unused_b, trk);
         }
         let _t = dt::scope(Slot::ReapEvictTexturesDrop);
         drop(evicted);

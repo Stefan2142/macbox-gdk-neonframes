@@ -92,7 +92,7 @@ impl Ours {
 impl Drop for Ours {
     // The GPU may still read it: released and freed frames on.
     fn drop(&mut self) {
-        super::memory::bury_as(self.handle, super::memory::Kind::Buffer);
+        super::memory::bury_as(self.handle, super::memory::Kind::Buffer, 0);
         super::memory::bury_memory(self.at);
     }
 }

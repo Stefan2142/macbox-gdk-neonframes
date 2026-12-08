@@ -2004,7 +2004,7 @@ impl Drop for MetalHeap {
         }
         // Lists recorded or running may still read it: released and freed
         // frames on (`metal::memory::bury`).
-        crate::metal::memory::bury_as(self.handle, crate::metal::memory::Kind::Buffer);
+        crate::metal::memory::bury_as(self.handle, crate::metal::memory::Kind::Buffer, self.bytes as u64);
         crate::metal::memory::bury_memory(self.entries.cast());
         let _ = self.bytes;
     }
@@ -2670,14 +2670,14 @@ fn shadow_typed_view(
     let mut tmp = Vec::new();
     let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
-        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer);
+        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer, alloc_len as u64);
         return Err(4);
     };
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
         crate::metal::memory::bury_view(v.handle);
-        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer);
+        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer, alloc_len as u64);
         return Ok(existing.resource_id);
     }
     let id = v.resource_id;

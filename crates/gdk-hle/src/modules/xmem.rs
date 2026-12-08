@@ -2305,6 +2305,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut Working
 /// [`XMemGetWorkingSetStatistics`] with the caller's return address `ret`.
 extern "system" fn working_set_from(which: u32, out: *mut WorkingSet, ret: usize) -> BOOL {
     gdk_gpu::diag_xmem::call(gdk_gpu::diag_xmem::WS);
+    #[cfg(test)]
+    tests::LAST_RET.set(ret);
     if out.is_null() {
         return 0;
     }
@@ -2318,13 +2320,16 @@ extern "system" fn working_set_from(which: u32, out: *mut WorkingSet, ret: usize
     let process = counters.PagefileUsage;
     // mac: the title's own memory, walked at most once a second.
     let (own, walk_ns) = own::used();
+    // mac: `MACBOX_XMEM_WS_TITLE_ONLY=1` tells the title its own
+    // memory (the process's until a walk completed); off, the process's.
+    let title = own::title_only();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: process,
+        title_used: own::told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    gdk_gpu::diag_xmem::told(stats.title_used as u64, stats.title_limit as u64, process as u64, own.map(|o| o as u64), false, walk_ns);
+    gdk_gpu::diag_xmem::told(stats.title_used as u64, stats.title_limit as u64, process as u64, own.map(|o| o as u64), title, walk_ns);
     own::log_call(which, &stats, process, own, ret);
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
@@ -2353,10 +2358,44 @@ mod own {
         RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records a reservation of the title's at `base`.
+    /// Whether reservations are recorded and walked: only with
+    /// `MACBOX_XMEM_WS_TITLE_ONLY=1` or `MACBOX_XMEM_WS_WALK=1` (diagnostics);
+    /// else no lock on allocation or release and no walk on the title's
+    /// thread. Always in this crate's tests.
+    pub(super) fn tracking() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        cfg!(test) || *ON.get_or_init(|| title_only() || std::env::var("MACBOX_XMEM_WS_WALK").is_ok_and(|v| v == "1"))
+    }
+
+    /// Records a reservation of the title's at `base` (when [`tracking`]).
     pub(super) fn reserved(base: usize, size: usize) {
+        if !tracking() {
+            return;
+        }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         reservations().insert(base, (size, id));
+    }
+
+    /// `MACBOX_XMEM_WS_TITLE_ONLY=1` (default off): `XMemGetWorkingSetStatistics`
+    /// tells the title its own memory as `title_used`.
+    pub(super) fn title_only() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("MACBOX_XMEM_WS_TITLE_ONLY").is_ok_and(|v| v == "1");
+            if on {
+                tracing::info!("MACBOX_XMEM_WS_TITLE_ONLY=1: XMemGetWorkingSetStatistics tells the title its own memory, not the process's");
+            }
+            on
+        })
+    }
+
+    /// The `title_used` told: the title's own figure with the switch on and
+    /// one known, else the process-wide one (today's).
+    pub(super) fn told(own: Option<usize>, process: usize, title: bool) -> usize {
+        match (title, own) {
+            (true, Some(own)) => own,
+            _ => process,
+        }
     }
 
     /// Whether a reservation at `base` is recorded.
@@ -2368,6 +2407,9 @@ mod own {
     /// Releases the reservation at `base` with `free` and, if that worked,
     /// forgets the entry read before (one made there since stays).
     pub(super) fn released(base: usize, free: impl FnOnce() -> bool) -> bool {
+        if !tracking() {
+            return free();
+        }
         let before = reservations().get(&base).copied();
         let freed = free();
         if freed && let Some(entry) = before {
@@ -2413,11 +2455,14 @@ mod own {
         (complete.then_some(total), regions)
     }
 
-    /// The title's own memory in use, walked again at most once a second
+    /// The title's own memory in use ([`tracking`] only: else `None`), walked again at most once a second
     /// (the last complete figure meanwhile, `None` before one), and the
     /// walk's ns (0 without a walk now).
     pub(super) fn used() -> (Option<usize>, u64) {
         use std::time::{Duration, Instant};
+        if !tracking() {
+            return (None, 0);
+        }
         static LAST: Mutex<Option<(Instant, Option<usize>)>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, own)) = *last
@@ -2860,6 +2905,51 @@ mod tests {
         // A failed query gives no figure (a partial one would under-count).
         let mut walked = BTreeMap::from([(0x10000usize, 0x30000usize)]);
         assert_eq!(own::committed_private_with(&mut walked, |_| None).0, None);
+    }
+
+    thread_local! {
+        /// The return address `working_set_from` was handed last on this thread.
+        pub(super) static LAST_RET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    #[inline(never)]
+    fn the_working_set_entry_hands_on_its_caller_s_return_address() {
+        let mut ws = WorkingSet::default();
+        let entry: extern "system" fn(u32, *mut WorkingSet) -> BOOL = std::hint::black_box(XMemGetWorkingSetStatistics);
+        assert_eq!(entry(0x2000_0001, &mut ws), 1);
+        let ret = LAST_RET.get();
+        let here = the_working_set_entry_hands_on_its_caller_s_return_address as fn() as usize;
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert!(ret > here && ret - here < 0x4000, "return address {ret:#x} is not in the caller at {here:#x}");
+        }
+        assert!(ws.title_limit > 0 && ws.title_used > 0, "the call still fills the statistics: {ws:?}");
+    }
+
+    #[test]
+    fn heap_blocks_and_physical_pages_are_counted_back_down() {
+        let heap0 = own::HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(own::HEAP_BYTES.load(Ordering::Relaxed) >= heap0 + 1000);
+        XMemFreeDefault(block, 0);
+        assert_eq!(own::HEAP_BYTES.load(Ordering::Relaxed), heap0);
+        let phys0 = own::PHYSICAL_BYTES.load(Ordering::Relaxed);
+        let (mut n, mut pages) = (3usize, [0usize; 3]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(own::PHYSICAL_BYTES.load(Ordering::Relaxed), phys0 + 3 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(own::PHYSICAL_BYTES.load(Ordering::Relaxed), phys0 + PAGE);
+        // A page freed twice is counted once.
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert_eq!(own::PHYSICAL_BYTES.load(Ordering::Relaxed), phys0);
+    }
+
+    #[test]
+    fn only_the_switch_tells_the_title_its_own_memory() {
+        assert_eq!(own::told(Some(5 << 30), 23 << 30, false), 23 << 30, "off: the process's, as before");
+        assert_eq!(own::told(Some(5 << 30), 23 << 30, true), 5 << 30);
+        assert_eq!(own::told(None, 23 << 30, true), 23 << 30, "no complete walk yet: the process's");
     }
 
     #[test]

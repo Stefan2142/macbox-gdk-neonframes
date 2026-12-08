@@ -1591,8 +1591,11 @@ pub fn lead_text(leads: &mut [u64], unknown: u64) -> String {
 /// (`written`, 10); textures made again at a key evicted within
 /// `REMADE_WITHIN` frames (11) and of those, the ones whose evicted texture
 /// the GPU had written (12); the span eviction's BUILDING write hold, ticks
-/// (13) and holds (14).
-pub const EVICT_COUNTS: usize = 15;
+/// (13) and holds (14); `MACBOX_EVICT_MAX_PER_PASS`'s cut passes (15) and
+/// whole passes past its safety margin (16); the texture pass's TEXTURES
+/// walks, ticks (17) and walks (18); the candidates a capped pass left for
+/// the next frame's (19, gauge).
+pub const EVICT_COUNTS: usize = 20;
 /// mac: the frames an evicted texture's key is remembered, for `remade=`.
 pub const REMADE_WITHIN: u64 = 300;
 
@@ -1600,7 +1603,10 @@ pub const REMADE_WITHIN: u64 = 300;
 /// texture eviction and of the span eviction between two presents; empty
 /// when neither ran. after a texture pass with candidates, also
 /// `bytes=<MiB>M full=<drains above the hard budget> lb=<GiB>G ub=<GiB>G
-/// trk=<n> gw=<gpu_written>/<written>`; `remade=<n>(gw=<n>)` when textures
+/// trk=<n> gw=<gpu_written>/<written>` (`full`: passes with no bound on
+/// their size); `scan=<ms>/<walks>` when it walked TEXTURES (a pass taking
+/// up a capped pass's candidates does not); `rest=<n>` candidates a capped
+/// pass left; `remade=<n>(gw=<n>)` when textures
 /// were made again at keys evicted in the last `REMADE_WITHIN` frames; after
 /// a span pass `bw=<ms>/<holds>`, its BUILDING write hold.
 pub fn evict_text(now: &[u64; EVICT_COUNTS], before: &[u64; EVICT_COUNTS]) -> String {
@@ -1631,6 +1637,12 @@ fn evict_text_at(now: &[u64; EVICT_COUNTS], before: &[u64; EVICT_COUNTS], ns_per
     }
     if d[14] != 0 {
         out.push_str(&format!(" bw={:.1}/{}", d[13] as f64 * ns_per_tick / 1e6, d[14]));
+    }
+    if d[18] != 0 {
+        out.push_str(&format!(" scan={:.1}/{}", d[17] as f64 * ns_per_tick / 1e6, d[18]));
+    }
+    if d[15] != 0 || d[16] != 0 {
+        out.push_str(&format!(" capped={} fb={} rest={}", d[15], d[16], now[19]));
     }
     out.push(']');
     out
@@ -1692,16 +1704,16 @@ mod tests {
         assert_eq!(lead_text(&mut [], 0), "lead_ms=-");
         assert_eq!(lead_text(&mut [], 7), "lead_ms=-(n=0 unk=7)");
         assert_eq!(lead_text(&mut [8], 0), "lead_ms=8/8/8(n=1 unk=0)");
-        let before = [5, 4, 3, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0];
+        let before = [5, 4, 3, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(evict_text_at(&before, &before, 1.0), "");
-        let spans_only = [5, 4, 43, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 0, 0, 58_000_000, 1];
+        let spans_only = [5, 4, 43, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 0, 0, 58_000_000, 1, 0, 0, 0, 0, 0];
         assert_eq!(evict_text_at(&spans_only, &before, 1.0), "[tex=0/0 spans=40/0 bw=58.0/1]");
-        let now = [905, 260, 43, 2, 81 << 20, 2, 7 << 30, 3 << 29, 10, 4, 9, 0, 0, 0, 0];
+        let now = [905, 260, 43, 2, 81 << 20, 2, 7 << 30, 3 << 29, 10, 4, 9, 0, 0, 0, 0, 1, 0, 2_500_000, 1, 3763];
         assert_eq!(
             evict_text_at(&now, &before, 1.0),
-            "[tex=900/256 spans=40/0 bytes=80M full=1 lb=7.00G ub=1.50G trk=7 gw=4/9]"
+            "[tex=900/256 spans=40/0 bytes=80M full=1 lb=7.00G ub=1.50G trk=7 gw=4/9 scan=2.5/1 capped=1 fb=0 rest=3763]"
         );
-        let remade = [5, 4, 3, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 6, 2, 0, 0];
+        let remade = [5, 4, 3, 2, 1 << 20, 1, 0, 0, 3, 0, 0, 6, 2, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(evict_text_at(&remade, &before, 1.0), "[tex=0/0 spans=0/0 remade=6(gw=2)]");
     }
 

@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 24
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -221,16 +221,105 @@ static int rfence_armed;
 static int render_barrier_pending;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
-static int residency_added;
-static u64 residency_removed;
 // Wraps of title memory and standalone textures come and go every frame. A
 // commit makes the driver wire a set's memory again, which takes hundreds of
 // ms for the big set (heaps, the title's physical memory): they live in a
 // set of their own, marked with `churn_key`.
 static id<MTLResidencySet> residency_churn;
-static int churn_added;
-static u64 churn_removed;
 static const char churn_key;
+// res_lazy: begin (plain C: tools/macos/tests/res-lazy.sh compiles this block alone)
+// Each residency set's (0 main, 1 churn) state under `residency_lock`:
+// additions since its last commit, removals applied (`removeAllocation`)
+// since then, and  removals queued but not applied yet.
+struct res_set {
+    int added;
+    unsigned long long removed, queued, queued_bytes;
+};
+// Commit paths (records, totals): batch, the batch's flush before a MetalFX
+// split, present, the present's frame-generation commits, the eager helper.
+enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_PATHS };
+// MACBOX_RES_REMOVE_LAZY=1 (default off). A removal no longer
+// goes into its set when the object is released; it waits in the set's
+// queue (the object retained: alive and resident, as a removed but
+// uncommitted allocation is). Slices of at most `slice` queued removals
+// (MACBOX_RES_REMOVE_SLICE, 256) are applied and committed:
+//  - with every commit of that set that has additions (any path);
+//  - at a present whose frame so far is shorter than `long_ns`
+//    (MACBOX_RES_REMOVE_LONG_MS, 50) and with today's count pending (64, or
+//    1 on every 32nd frame): a small removal-only commit. A frame that is
+//    long already gets none (stat[3]).
+// All of them at once, on any path, when everything held back (the queue's
+// and the applied removals' bytes, plus what the caller's caps hold) reaches
+// `limit` (MACBOX_HELD_LIMIT_MIB, 1024): today's full removal commit. That
+// bounds the wait: removals wait only while frames are long and no set adds,
+// and never past the byte limit. `stat`: slices committed by presents,
+// removals carried by commits with additions, byte-limit commits, long
+// frames that skipped a slice.
+struct res_lazy {
+    int on;
+    unsigned long long slice, limit, long_ns, stat[4];
+};
+// The set operations a commit uses (the bridge's real ones; the test's fakes).
+struct res_ops_cb {
+    void *ctx;
+    // Applies (removeAllocation) the `n` oldest queued removals of `set`.
+    void (*apply)(void *ctx, int set, unsigned long long n);
+    // Commits `set` (from `path`).
+    void (*commit)(void *ctx, int set, int path);
+};
+// Commits each set with additions, or with at least `removed_min` (> 0)
+// applied removals; with `z->on`, applies queued removals as above first.
+// `frame_ns`: the present's frame so far; `held`: everything held back
+// (bytes). Returns the commits made. With `z->on` 0 this is exactly the
+// commit rule the bridge always had.
+static int res_commit_sets(struct res_lazy *z, struct res_set s[2], unsigned long long removed_min, int path,
+                           unsigned long long frame_ns, unsigned long long held, const struct res_ops_cb *ops)
+{
+    int n = 0;
+    int lazy = z->on;
+    int fallback = lazy && (s[0].queued || s[1].queued) && held >= z->limit;
+    if (fallback) z->stat[2]++;
+    for (int k = 0; k < 2; k++) {
+        struct res_set *t = &s[k];
+        unsigned long long take = 0;
+        if (lazy && t->queued) {
+            unsigned long long slice = t->queued < z->slice ? t->queued : z->slice;
+            if (fallback) {
+                take = t->queued;
+            } else if (t->added) {
+                take = slice;
+                z->stat[1] += take;
+            } else if (path == RP_PRESENT && removed_min && t->queued >= removed_min) {
+                if (frame_ns < z->long_ns) {
+                    take = slice;
+                    z->stat[0]++;
+                } else {
+                    z->stat[3]++;
+                }
+            }
+            if (take) {
+                ops->apply(ops->ctx, k, take);
+                t->queued -= take;
+                t->removed += take;
+            }
+        }
+        if (t->added || (removed_min && t->removed >= removed_min) || take) {
+            ops->commit(ops->ctx, k, path);
+            t->added = 0;
+            t->removed = 0;
+            n++;
+        }
+    }
+    return n;
+}
+// res_lazy: end
+static struct res_set res_sets[2];
+#define residency_added (res_sets[0].added)
+#define residency_removed (res_sets[0].removed)
+#define churn_added (res_sets[1].added)
+#define churn_removed (res_sets[1].removed)
+static struct res_lazy res_lazy = { 0, 256, 1024ull << 20, 50000000ull, { 0, 0, 0, 0 } };
+static u64 res_cur_frame, res_held_other, res_frame_ns, res_last_present_ns;
 // Residency variants, each off by default (all off: the code above and below
 // behaves as before).
 // MACBOX_METAL_RES_DEFER=1: an add or remove that finds `residency_lock`
@@ -275,14 +364,80 @@ static _Atomic u64 res_eager_n, res_eager_ns, res_eager_max, res_eager_skipped, 
 static u64 now_ns(void);
 struct res_pend { u64 adds, add_bytes, rems, rem_bytes; };
 static struct res_pend res_pend[2];
-enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_PATHS };
 #define RES_REC_OUT 16
 static u64 res_rec[RES_REC_OUT][6];
 static u64 res_rec_n;
-// Per path since start: commits, adds, removes, add bytes, remove bytes, ns, removal-only commits.
-static u64 res_tot[RP_PATHS][7];
-// Reserved for the lazy removals' counters (`present_args.lazy[2..]`; zero here).
-static u64 res_lazy_stat[4];
+// Per path since start: commits, adds, removes, add bytes, remove bytes, ns,
+// removal-only commits, removals carried by commits with additions, ns of
+// the removal-only commits.
+#define RES_TOT 9
+static u64 res_tot[RP_PATHS][RES_TOT];
+// the sets' queued removals (retained objects, oldest first).
+struct res_queue {
+    void **obj;
+    u64 *bytes;
+    size_t head, n, cap;
+};
+static struct res_queue res_queue[2];
+// Queues the removal of `allocation` from set `set` (under the lock); 0 if
+// the queue could not grow (the caller then removes it at once, as before).
+static int res_queue_push_locked(int set, id<MTLAllocation> allocation, u64 bytes)
+{
+    struct res_queue *q = &res_queue[set];
+    if (q->head && q->head * 2 >= q->n) {
+        memmove(q->obj, q->obj + q->head, (q->n - q->head) * sizeof(*q->obj));
+        memmove(q->bytes, q->bytes + q->head, (q->n - q->head) * sizeof(*q->bytes));
+        q->n -= q->head;
+        q->head = 0;
+    }
+    if (q->n == q->cap) {
+        size_t cap = q->cap ? q->cap * 2 : 1024;
+        void **obj = realloc(q->obj, cap * sizeof(*obj));
+        if (!obj) return 0;
+        q->obj = obj;
+        u64 *bytes_ = realloc(q->bytes, cap * sizeof(*bytes_));
+        if (!bytes_) return 0;
+        q->bytes = bytes_;
+        q->cap = cap;
+    }
+    q->obj[q->n] = (__bridge_retained void *)allocation;
+    q->bytes[q->n] = bytes;
+    q->n++;
+    res_sets[set].queued++;
+    res_sets[set].queued_bytes += bytes;
+    return 1;
+}
+static void res_count_locked(int churn, int add, u64 bytes);
+// `res_ops_cb.apply`: removes the `n` oldest queued allocations from `set`.
+// Our queue's reference is let go at once: the set keeps the allocation
+// alive until the commit that applies the removal (checked:
+// tools/macos/tests/res-set-retains.sh).
+static void res_queue_apply(void *ctx, int set, unsigned long long n)
+{
+    (void)ctx;
+    struct res_queue *q = &res_queue[set];
+    for (unsigned long long i = 0; i < n && q->head < q->n; i++) {
+        id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)q->obj[q->head];
+        u64 bytes = q->bytes[q->head++];
+        if (set) [residency_churn removeAllocation:allocation];
+        else [residency removeAllocation:allocation];
+        res_count_locked(set, 0, bytes);
+        res_sets[set].queued_bytes -= bytes;
+    }
+}
+static void res_note_commit_locked(int set, int path, u64 ns);
+// `res_ops_cb.commit`: the set's commit, timed for the records and the call timers.
+static void res_set_commit(void *ctx, int set, int path)
+{
+    (void)ctx;
+    u64 bt = bt_begin();
+    u64 t0 = now_ns();
+    if (set) [residency_churn commit];
+    else [residency commit];
+    res_note_commit_locked(set, path, now_ns() - t0);
+    bt_end(set ? BT_RES_COMMIT_WRAPS : BT_RES_COMMIT_MAIN, bt);
+}
+static const struct res_ops_cb res_ops_real = { NULL, res_queue_apply, res_set_commit };
 static void res_count_locked(int churn, int add, u64 bytes)
 {
     struct res_pend *p = &res_pend[churn ? 1 : 0];
@@ -305,7 +460,12 @@ static void res_note_commit_locked(int set, int path, u64 ns)
     t[3] += p->add_bytes;
     t[4] += p->rem_bytes;
     t[5] += ns;
-    if (!p->adds) t[6]++;
+    if (!p->adds) {
+        t[6]++;
+        t[8] += ns;
+    } else {
+        t[7] += p->rems;
+    }
     if (res_rec_n < RES_REC_OUT) {
         u64 *r = res_rec[res_rec_n];
         r[0] = (u64)path | (u64)set << 8;
@@ -320,6 +480,8 @@ static void res_note_commit_locked(int set, int path, u64 ns)
 }
 static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
 {
+    // MACBOX_RES_REMOVE_LAZY: a removal waits in its set's queue (res_commit_sets applies it).
+    if (!add && res_lazy.on && res_queue_push_locked(churn ? 1 : 0, allocation, bytes)) return;
     res_count_locked(churn, add, bytes);
     if (add) {
         if (churn) {
@@ -436,29 +598,11 @@ static void res_eager_wake(int force);
 // removals; `path` (RP_*) names the caller for the records.
 static int commit_residency_locked(u64 removed_min, int path)
 {
-    int n = 0;
     res_drain_locked();
-    if (residency_added || (removed_min && residency_removed >= removed_min)) {
-        u64 bt = bt_begin();
-        u64 t0 = now_ns();
-        [residency commit];
-        res_note_commit_locked(0, path, now_ns() - t0);
-        bt_end(BT_RES_COMMIT_MAIN, bt);
-        residency_added = 0;
-        residency_removed = 0;
-        n++;
-    }
-    if (churn_added || (removed_min && churn_removed >= removed_min)) {
-        u64 bt = bt_begin();
-        u64 t0 = now_ns();
-        [residency_churn commit];
-        res_note_commit_locked(1, path, now_ns() - t0);
-        bt_end(BT_RES_COMMIT_WRAPS, bt);
-        churn_added = 0;
-        churn_removed = 0;
-        n++;
-    }
-    return n;
+    // Everything held back: queued and applied removals, and the caller's share.
+    u64 held = res_held_other + res_pend[0].rem_bytes + res_pend[1].rem_bytes + res_sets[0].queued_bytes
+        + res_sets[1].queued_bytes;
+    return res_commit_sets(&res_lazy, res_sets, removed_min, path, res_frame_ns, held, &res_ops_real);
 }
 static void leave_residency(id<MTLAllocation> allocation)
 {
@@ -470,6 +614,11 @@ static void leave_residency(id<MTLAllocation> allocation)
         return;
     }
     os_unfair_lock_lock(&residency_lock);
+    if (res_lazy.on && res_queue_push_locked(objc_getAssociatedObject(allocation, &churn_key) != nil, allocation, bytes)) {
+        os_unfair_lock_unlock(&residency_lock);
+        bt_end(BT_RES_REMOVE, bt);
+        return;
+    }
     res_count_locked(objc_getAssociatedObject(allocation, &churn_key) != nil, 0, bytes);
     if (objc_getAssociatedObject(allocation, &churn_key)) {
         [residency_churn removeAllocation:allocation];
@@ -1413,6 +1562,16 @@ static void res_variants_init(void)
         }
         pthread_attr_destroy(&attr);
     }
+    v = getenv("MACBOX_RES_REMOVE_LAZY");
+    res_lazy.on = v && strcmp(v, "1") == 0;
+    if (res_lazy.on) {
+        res_lazy.slice = env_u64("MACBOX_RES_REMOVE_SLICE", res_lazy.slice, 1, 1000000);
+        res_lazy.long_ns = env_u64("MACBOX_RES_REMOVE_LONG_MS", res_lazy.long_ns / 1000000, 1, 10000) * 1000000ull;
+        res_lazy.limit = env_u64("MACBOX_HELD_LIMIT_MIB", res_lazy.limit >> 20, 1, 65536) << 20;
+        fprintf(stderr, "macbox_metal: MACBOX_RES_REMOVE_LAZY=1: removals queued, committed %llu at a time with additions or "
+                "on presents of frames under %llu ms; all at once past %llu MiB held (MACBOX_HELD_LIMIT_MIB)\n",
+                res_lazy.slice, res_lazy.long_ns / 1000000, res_lazy.limit >> 20);
+    }
     if (res_defer || res_eager || res_prewarm)
         fprintf(stderr, "macbox_metal: residency variants: defer=%d eager=%d (debounce %llu us, quiet %llu us, main %d within %llu us of a present) prewarm_heap=%d\n",
                 res_defer, res_eager, res_eager_debounce_us, res_eager_quiet_ns / 1000, res_eager_main,
@@ -2162,12 +2321,15 @@ struct present_args {
     u64 ph[7];
     // residency commits since the last hand-out (`res_rec`:
     // how many, the first RES_REC_OUT of them), the per-path totals since
-    // start, and removals applied but not committed yet: count, bytes
-    // (then 4 words reserved, zero). res_ok: 1 once filled (the main path only).
+    // start, and removals applied but not committed yet: count, bytes, then
+    // MACBOX_RES_REMOVE_LAZY's `res_lazy.stat`. res_ok: 1 once filled (the main path only).
     u64 res_ok, res_n;
     u64 res[RES_REC_OUT][6];
-    u64 res_tot[RP_PATHS][7];
+    u64 res_tot[RP_PATHS][RES_TOT];
     u64 lazy[6];
+    // In: the bytes the caller's protections hold back, which
+    // share MACBOX_HELD_LIMIT_MIB with the pending removals.
+    u64 held;
 };
 // Hands the residency records to the present (under `residency_lock`).
 static void res_hand_out_locked(struct present_args *a)
@@ -2177,9 +2339,9 @@ static void res_hand_out_locked(struct present_args *a)
     memcpy(a->res, res_rec, sizeof(a->res));
     memcpy(a->res_tot, res_tot, sizeof(a->res_tot));
     res_rec_n = 0;
-    a->lazy[0] = residency_removed + churn_removed;
-    a->lazy[1] = res_pend[0].rem_bytes + res_pend[1].rem_bytes;
-    for (int i = 0; i < 4; i++) a->lazy[2 + i] = res_lazy_stat[i];
+    a->lazy[0] = residency_removed + churn_removed + res_sets[0].queued + res_sets[1].queued;
+    a->lazy[1] = res_pend[0].rem_bytes + res_pend[1].rem_bytes + res_sets[0].queued_bytes + res_sets[1].queued_bytes;
+    for (int i = 0; i < 4; i++) a->lazy[2 + i] = res_lazy.stat[i];
 }
 static u64 bt_slow_read;
 // Fills `a`'s call timers (one caller at a time: the presenting thread).
@@ -2591,6 +2753,12 @@ static NTSTATUS present(void *p)
         {
             u64 r0 = stats_enabled() ? now_ns() : 0;
             u64 bt_rc3 = bt_begin();
+            res_cur_frame = a->frame;
+            res_held_other = a->held;
+            // The frame so far (from the last present's commit to this one).
+            u64 tnow = now_ns();
+            res_frame_ns = res_last_present_ns ? tnow - res_last_present_ns : 0;
+            res_last_present_ns = tnow;
             if (commit_residency_locked((a->frame & 31) == 0 ? 1 : 64, RP_PRESENT) && stats_enabled()) {
                 gstats.res_commits++;
                 gstats.res_commit_ns += now_ns() - r0;

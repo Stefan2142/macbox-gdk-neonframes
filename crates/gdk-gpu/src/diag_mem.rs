@@ -37,7 +37,9 @@
 //!   compressor-occupied memory (GiB) at this present.
 //!
 //! 5-second "metal frame summary" fields: `host=[...]` and `vm=[...]` (the
-//! window's process and machine VM counters), `res=[<path>=<commits>c+<adds>(<MiB>M)-<removes>(<MiB>M)=<ms>,max<ms>,ro<removal-only> ... pend= pendmax=]`,
+//! window's process and machine VM counters), `res=[<path>=<commits>c+<adds>(<MiB>M)-<removes>(<MiB>M)=<ms>,max<ms>,ro<removal-only>=<their ms>,mix-<removals in commits with additions> ... pend= pendmax= lazy=<present slices>/<removals carried by additions>/<byte-limit commits>/<long frames skipped>]`
+//! (a paired run compares, per path, ro ms and mix- removals: whether the
+//! batch path's commits grew by what the present's lost),
 //! `reap=[...]` (the window's sums, the largest depth and age), `tslow=[...]`.
 
 use std::fmt::Write;
@@ -48,8 +50,9 @@ const PATH_NAMES: [&str; PATHS] = ["b", "m", "p", "f", "h"];
 /// Commit records handed out per present (`RES_REC_OUT`).
 pub(crate) const REC_OUT: usize = 16;
 /// Words per path in the bridge's totals: commits, adds, removes, add
-/// bytes, remove bytes, ns, removal-only commits.
-pub(crate) const TOT: usize = 7;
+/// bytes, remove bytes, ns, removal-only commits, removals carried by
+/// commits with additions, ns of the removal-only commits.
+pub(crate) const TOT: usize = 9;
 
 fn mib(bytes: u64) -> u64 {
     bytes >> 20
@@ -96,14 +99,22 @@ pub(crate) struct ResWindow {
     max_ns: [u64; PATHS],
     pend: (u64, u64),
     pend_max: u64,
+    /// `MACBOX_RES_REMOVE_LAZY`'s counters (the bridge's `res_lazy.stat`) at
+    /// the window's start and now.
+    lazy_start: Option<[u64; 4]>,
+    lazy: [u64; 4],
 }
 
 impl ResWindow {
     /// One present's hand-out (the bridge's totals since start, its records).
-    pub(crate) fn note(&mut self, tot: &[[u64; TOT]; PATHS], n: u64, recs: &[[u64; 6]; REC_OUT], pend: (u64, u64)) {
+    pub(crate) fn note(&mut self, tot: &[[u64; TOT]; PATHS], n: u64, recs: &[[u64; 6]; REC_OUT], pend: (u64, u64), lazy: &[u64; 4]) {
         if self.start.is_none() {
             self.start = Some(*tot);
         }
+        if self.lazy_start.is_none() {
+            self.lazy_start = Some(*lazy);
+        }
+        self.lazy = *lazy;
         self.last = Some(*tot);
         for r in recs.iter().take((n as usize).min(REC_OUT)) {
             if let Some(m) = self.max_ns.get_mut((r[0] & 0xff) as usize) {
@@ -130,7 +141,7 @@ impl ResWindow {
             }
             let _ = write!(
                 out,
-                "{name}={}c+{}({}M)-{}({}M)={:.1}ms,max{:.1},ro{}",
+                "{name}={}c+{}({}M)-{}({}M)={:.1}ms,max{:.1},ro{}={:.1}ms,mix-{}",
                 d[0],
                 d[1],
                 mib(d[3]),
@@ -138,14 +149,32 @@ impl ResWindow {
                 mib(d[4]),
                 d[5] as f64 / 1e6,
                 self.max_ns[p] as f64 / 1e6,
-                d[6]
+                d[6],
+                d[8] as f64 / 1e6,
+                d[7]
             );
         }
         if out.len() > 1 {
             out.push(' ');
         }
-        let _ = write!(out, "pend=-{}({}M) pendmax={}M]", self.pend.0, mib(self.pend.1), mib(self.pend_max));
-        *self = ResWindow { start: Some(last), last: Some(last), ..Default::default() };
+        let _ = write!(out, "pend=-{}({}M) pendmax={}M", self.pend.0, mib(self.pend.1), mib(self.pend_max));
+        // `MACBOX_RES_REMOVE_LAZY` (the window's): slices committed by
+        // presents, removals carried by commits with additions, commits of
+        // everything at the byte limit, long frames that skipped a slice.
+        let l0 = self.lazy_start.unwrap_or(self.lazy);
+        if self.lazy != [0; 4] {
+            let _ = write!(
+                out,
+                " lazy={}/{}/{}/{}",
+                self.lazy[0].wrapping_sub(l0[0]),
+                self.lazy[1].wrapping_sub(l0[1]),
+                self.lazy[2].wrapping_sub(l0[2]),
+                self.lazy[3].wrapping_sub(l0[3])
+            );
+        }
+        out.push(']');
+        let lazy = self.lazy;
+        *self = ResWindow { start: Some(last), last: Some(last), lazy_start: Some(lazy), lazy, ..Default::default() };
         out
     }
 }
@@ -168,6 +197,17 @@ pub(crate) struct Reap {
     pub(crate) depth: u64,
     pub(crate) age: u64,
     pub(crate) lag: u64,
+    /// `MACBOX_REAP_MAX_PER_FRAME`: drains that left due items queued, and
+    /// drains of everything due past the high-water mark, the age limit and
+    /// the shared byte limit.
+    pub(crate) capped: u64,
+    pub(crate) fallbacks: [u64; 3],
+    /// Gauges: the queue's bytes by kind, the bytes a capped drain carried,
+    /// everything the protections hold back, the shared limit (`MACBOX_HELD_LIMIT_MIB`).
+    pub(crate) qbytes: [u64; KINDS],
+    pub(crate) carry: u64,
+    pub(crate) held: u64,
+    pub(crate) limit: u64,
 }
 
 /// `[depth= age= lag= tex=n/ms … mem= pinned=]` from two snapshots (gauges
@@ -191,6 +231,22 @@ pub(crate) fn reap_text(now: &Reap, before: &Reap, ns_per_tick: f64) -> String {
     }
     if pinned != 0 {
         let _ = write!(out, " pinned={pinned}");
+    }
+    let qb: u64 = now.qbytes.iter().sum();
+    if qb != 0 {
+        let _ = write!(out, " qb={}M(", mib(qb));
+        for (k, b) in now.qbytes.iter().enumerate() {
+            let _ = write!(out, "{}{}", if k > 0 { "/" } else { "" }, mib(*b));
+        }
+        out.push(')');
+    }
+    let capped = d(now.capped, before.capped);
+    let fb: [u64; 3] = std::array::from_fn(|i| d(now.fallbacks[i], before.fallbacks[i]));
+    if capped != 0 || fb != [0; 3] || now.carry != 0 {
+        let _ = write!(out, " capped={capped} fb={}/{}/{} carry={}M", fb[0], fb[1], fb[2], mib(now.carry));
+    }
+    if now.held != 0 {
+        let _ = write!(out, " held={}M/{}M", mib(now.held), mib(now.limit));
     }
     out.push(']');
     out
@@ -268,20 +324,21 @@ mod tests {
         let mut w = ResWindow::default();
         let mut tot = [[0u64; TOT]; PATHS];
         let none = [[0u64; 6]; REC_OUT];
-        w.note(&tot, 0, &none, (0, 0));
-        tot[0] = [3, 30, 2, 3 << 20, 1 << 20, 6_000_000, 0];
-        tot[2] = [1, 0, 2773, 0, 870 << 20, 445_800_000, 1];
+        w.note(&tot, 0, &none, (0, 0), &[0; 4]);
+        tot[0] = [3, 30, 2, 3 << 20, 1 << 20, 6_000_000, 0, 2, 0];
+        tot[2] = [1, 0, 2773, 0, 870 << 20, 445_800_000, 1, 0, 445_800_000];
         let mut recs = [[0u64; 6]; REC_OUT];
         recs[0] = rec(0, 1, 10, 0, 1 << 20, 0, 5_000_000);
         recs[1] = rec(2, 1, 0, 2773, 0, 870 << 20, 445_800_000);
-        w.note(&tot, 2, &recs, (7, 2 << 20));
+        w.note(&tot, 2, &recs, (7, 2 << 20), &[0; 4]);
         assert_eq!(
             w.take_text(),
-            "[b=3c+30(3M)-2(1M)=6.0ms,max5.0,ro0 p=1c+0(0M)-2773(870M)=445.8ms,max445.8,ro1 pend=-7(2M) pendmax=2M]"
+            "[b=3c+30(3M)-2(1M)=6.0ms,max5.0,ro0=0.0ms,mix-2 p=1c+0(0M)-2773(870M)=445.8ms,max445.8,ro1=445.8ms,mix-0 pend=-7(2M) pendmax=2M]"
         );
         // The next window starts at the last totals.
-        w.note(&tot, 0, &none, (0, 0));
-        assert_eq!(w.take_text(), "[pend=-0(0M) pendmax=0M]");
+        w.note(&tot, 0, &none, (0, 0), &[5, 1, 0, 3]);
+        w.note(&tot, 0, &none, (0, 0), &[9, 2, 1, 4]);
+        assert_eq!(w.take_text(), "[pend=-0(0M) pendmax=0M lazy=9/2/1/4]");
     }
 
     #[test]
@@ -295,6 +352,21 @@ mod tests {
             "[depth=9000 age=7 lag=3 tex=100/2.0 view=50/0.1 wrap=20/3.0 other=1/0.0 mem=2 pinned=1]"
         );
         assert_eq!(reap_text(&Reap::default(), &Reap::default(), 1.0), "");
+        let capped = Reap {
+            drains: 1,
+            depth: 9,
+            capped: 1,
+            fallbacks: [2, 0, 1],
+            qbytes: [300 << 20, 0, 64 << 20, 1 << 20, 0],
+            carry: 120 << 20,
+            held: 900 << 20,
+            limit: 1 << 30,
+            ..Default::default()
+        };
+        assert_eq!(
+            reap_text(&capped, &before, 1.0),
+            "[depth=9 age=0 lag=0 qb=365M(300/0/64/1/0) capped=1 fb=2/0/1 carry=120M held=900M/1024M]"
+        );
     }
 
     #[test]

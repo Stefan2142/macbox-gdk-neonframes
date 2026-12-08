@@ -590,7 +590,14 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs {
+            frame,
+            refit: u64::from(refit),
+            texture,
+            overlay,
+            held: memory::held_outside_bridge(),
+            ..Default::default()
+        };
         {
             let _t = crate::diag_time::probed(crate::diag_time::Slot::PresentBridge);
             // SAFETY: the entry's struct.
@@ -670,7 +677,8 @@ impl Metal {
         }
         let pend = (args.lazy[0], args.lazy[1]);
         if args.res_ok != 0 {
-            p.mem.res.note(&args.res_tot, args.res_n, &args.res, pend);
+            memory::note_pending_removals(args.lazy[1]);
+            p.mem.res.note(&args.res_tot, args.res_n, &args.res, pend, &[args.lazy[2], args.lazy[3], args.lazy[4], args.lazy[5]]);
         }
         let mem_frame = queue::stats_timing_on().then(|| {
             let (vm, host) = match bridge::task_events_host() {
