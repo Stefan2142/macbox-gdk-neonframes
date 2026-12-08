@@ -59,6 +59,11 @@ slots! {
     // `track` in the batched pass (once per pass), in `take` for a pass of one texture.
     QExecuteUploadProbeTracked = "q.execute.upload.probe.tracked", "MACBOX_DIAG_UPLOAD_PROBES: asking whether new textures' pages were watched already (the guard lock as reader; n = passes with new textures)";
     QExecuteUploadProbeLead = "q.execute.upload.probe.lead", "MACBOX_DIAG_UPLOAD_PROBES: looking up DirectStorage's last write over new textures' pages, and keeping the leads (two mutexes; n = passes with new textures)";
+    // mac: the churn probes (the same switch). `again` is NOT inside `q.execute.upload`: it runs where a texture's last
+    // resource is released (`forget_at`) and where a host texture is made (inside `tex.make`'s caller, `tex.lookup`).
+    // `seen` is inside `detile.copy`, on the pool's threads (summed).
+    QExecuteUploadProbeAgain = "q.execute.upload.probe.again", "MACBOX_DIAG_UPLOAD_PROBES: the table of forgotten textures: noting a forgotten one with its uploaded hashes (n = forget_at calls that dropped textures) and classing a newly made one (n = textures made); its mutex, wait included";
+    QExecuteUploadProbeSeen = "q.execute.upload.probe.seen", "MACBOX_DIAG_UPLOAD_PROBES: content seen before: hashing a subresource or row band the pass had no hash for (n = hashes) and asking the set of uploaded content once per texture with uploads (its mutex, wait included); pool threads summed";
     QExecuteUploadTrackSum = "q.execute.upload.track.sum", "the sampled checksum of a texture of untracked memory (n = textures)";
     QExecuteUploadTake = "q.execute.upload.take", "taking the write watch's state: tracker locks, clean checks, take_many (its steps: watch.take_many.*)";
     QExecuteUploadDetile = "q.execute.upload.detile", "the detile phase, wall time on the title's thread (pool dispatch and the recording included)";
@@ -183,8 +188,15 @@ slots! {
     DsWorkerPagesCopy = "ds.worker.pages.copy", "ds.worker.pages copying decoded bytes into the pages (requests not written in place)";
     DsWorkerReport = "ds.worker.report", "a worker telling title views where written pages show (PHYSICAL lookup, watch); after the decode for in-place requests";
     // After `ds.worker.report`: not one of the request split's parts ([`DS_PARTS`]).
-    DsWorkerHash = "ds.worker.hash", "a worker hashing a BCPack request's decoded bytes for the request log (MACBOX_DIAG_DS_HASH=1 only; outside ds.worker.bcpack)";
+    DsWorkerHash = "ds.worker.hash", "a worker hashing a request's bytes for the request log (MACBOX_DIAG_DS_HASH=1 only): a BCPack request's decoded bytes (outside ds.worker.bcpack), the bytes a cache hit delivered (outside ds.worker.cache.hit), and with MACBOX_DIAG_DS_ALL a zlib-only or plain request's";
     DsWorkerProbeWrote = "ds.worker.probe.wrote", "MACBOX_DIAG_UPLOAD_PROBES: a worker noting when it wrote title pages, for lead_ms (the write-time table's mutex, wait included; inside ds.worker.report for page destinations)";
+    // mac: MACBOX_DSTORAGE_MEMCACHE=1 (gdk-hle's `dscache`): the in-memory cache of decoded BCPack results. Inside
+    // `ds.worker`, outside its split ([`DS_PARTS`]) and outside `ds.worker.bcpack`.
+    DsWorkerCacheLookup = "ds.worker.cache.lookup", "MACBOX_DSTORAGE_MEMCACHE: a worker looking a BCPack request up in the cache of decoded results (its mutex, wait included)";
+    DsWorkerCacheHit = "ds.worker.cache.hit", "MACBOX_DSTORAGE_MEMCACHE: a worker copying a cached result into the destination (a hit; the page work around it is ds.worker.pages)";
+    DsWorkerCacheKeep = "ds.worker.cache.keep", "MACBOX_DSTORAGE_MEMCACHE: a worker copying a miss's decoded result for the cache, then adding it (its mutex, evictions): two calls per kept result";
+    DsWorkerCacheCheck = "ds.worker.cache.check", "MACBOX_DSTORAGE_MEMCACHE_CHECK: a worker comparing a hit's fresh decode with the cached bytes";
+    DsWorkerListCheck = "ds.worker.list_check", "MACBOX_DSTORAGE_MEMCACHE or MACBOX_DIAG_DS_REQUESTS: a page-list request noting the list it writes through (a copy per read of the list; inside ds.worker.pages for the first) and reading the title's list again after the write, to compare (detection only)";
     // Files.
     FileRead = "file.read", "the title's ReadFile";
     FileFread = "file.fread", "the title's fread";
@@ -701,6 +713,8 @@ const fn traced_by_length(slot: Slot) -> bool {
             | DsWorkerPagesView
             | DsWorkerPagesCopy
             | DsWorkerReport
+            | DsWorkerCacheHit
+            | DsWorkerCacheKeep
             | WatchRemapped
             | GpuWaitSerial
             | MemUnwrap
@@ -1059,8 +1073,13 @@ pub fn take_window(snap: &mut Snap) -> Delta {
 }
 
 /// mac: the texture upload pass's counters the long-frame line shows
-/// (`crate::metal::texture::upload_sums`, in [`upload_text`]'s order).
-pub const UPLOAD_COUNTS: usize = 23;
+/// (`crate::metal::texture::upload_sums`, in [`upload_text`]'s order): the
+/// pass's own, then the churn ones ([`churn_text`]).
+pub const UPLOAD_COUNTS: usize = UPLOAD_PASS + UPLOAD_CHURN;
+/// The upload pass's own counters ([`upload_text`]'s fields up to `detach=`).
+pub const UPLOAD_PASS: usize = 23;
+/// The churn counters ([`churn_text`]): 3 of `forgot=`, 16 of `again=`, 5 of `seen=`.
+pub const UPLOAD_CHURN: usize = 24;
 
 /// mac: the long-frame line's `up=` field: what the upload counters added
 /// between two presents. Of both refreshes (the frame's full one and the
@@ -1081,18 +1100,84 @@ pub const UPLOAD_COUNTS: usize = 23;
 /// alone, as the 5-second `up=` counts them: textures with work after the
 /// take, the ones that then had nothing to upload (false-dirty), untracked
 /// ones checksummed in turn, upload commands and their bytes, trackers
-/// attached and detached.
+/// attached and detached. Last, the churn fields ([`churn_text`]).
 pub fn upload_text(now: &[u64; UPLOAD_COUNTS], before: &[u64; UPLOAD_COUNTS], lead: Option<&str>) -> String {
     let d: [u64; UPLOAD_COUNTS] = std::array::from_fn(|i| now[i].wrapping_sub(before[i]));
+    let churn = churn_text(&std::array::from_fn(|i| d[UPLOAD_PASS + i]), lead.is_some());
     let (tracked, part, lead) = match lead {
         Some(lead) => (d[2].to_string(), d[3].to_string(), lead),
         None => ("-".to_string(), "-".to_string(), "lead_ms=-"),
     };
     format!(
         "[visit={} new={}(tracked={tracked} part={part}) {lead} first={}({}KiB) re={}({}KiB) re_mip={}({}KiB) re_fill={}({}KiB) \
-         re_dirty={}({}KiB) re_sum={}({}KiB) full:work={} false={} untrk={} cmds={}({}KiB) track={} detach={}]",
+         re_dirty={}({}KiB) re_sum={}({}KiB) full:work={} false={} untrk={} cmds={}({}KiB) track={} detach={} {churn}]",
         d[0], d[1], d[4], d[5] >> 10, d[6], d[7] >> 10, d[8], d[9] >> 10, d[10], d[11] >> 10, d[12],
         d[13] >> 10, d[14], d[15] >> 10, d[16], d[17], d[18], d[19], d[20] >> 10, d[21], d[22]
+    )
+}
+
+/// mac: the texture churn fields that end `up=` (the long-frame line's, of
+/// the frame; the 5-second "metal cpu breakdown" line's, totals of its
+/// window, not per frame), from what the churn counters added (`d`, in
+/// this order):
+///
+/// - `forgot=n(KiB) forget_calls=c` (always, with `MACBOX_METAL_STATS`):
+///   host textures dropped because the last title resource at their
+///   address was released (`crate::metal::texture::forget_at`) and their
+///   estimated bytes, and the calls (most find no texture to drop). A
+///   resource made there again gets a new host texture, whose first upload
+///   is a `first`.
+/// - `again=[key=n(KiB) le2=n(KiB) le30=n(KiB) le600=n(KiB) addr=n(KiB)
+///   fresh=n(KiB) same=n(KiB) diff=n(KiB)]` (`MACBOX_DIAG_UPLOAD_PROBES=1`,
+///   else `again=-`): host textures made (uploadable ones: no targets, no
+///   remakes for more usage) by what the table of forgotten textures (the
+///   last 200,000) says of their key: `key`, exactly this key (address,
+///   shape, element, format class) was forgotten before; of those, the
+///   ones forgotten at most 2 / 3 to 30 / 31 to 600 frames ago (separate
+///   buckets; the rest of `key` is older); `addr`, another description was
+///   forgotten at this address; `fresh`, neither. `n` counts them when
+///   made; the KiB are the bytes they get as a `first` upload, in the frame
+///   it comes (so `key + addr + fresh` KiB is `first`'s, but for remakes;
+///   a texture whose first look found only zeros gets its bytes later as a
+///   `re_fill`, counted in no class). `same` / `diff`: subresources (and
+///   their bytes) of `key` textures whose `first` upload has the content
+///   hash the forgotten texture last uploaded there / another one (not
+///   counted: the forgotten one never uploaded that subresource whole, or
+///   its state was in use when it was forgotten).
+/// - `seen=[first=s/tKiB re=s/tKiB zero=zKiB]` (the same switch, else
+///   `seen=-`): of the bytes uploaded for the first time / again (`t`,
+///   all-zero content left out), the ones whose content, as (hash, bytes,
+///   width, height, depth, element bytes, swizzle, format), some upload of
+///   the run had before (`s`; the set keeps the last 900,000 contents);
+///   `zero`: bytes of subresources found all zero or unmapped (a new
+///   texture's are not uploaded, a re-upload's are).
+pub fn churn_text(d: &[u64; UPLOAD_CHURN], probes: bool) -> String {
+    let forgot = format!("forgot={}({}KiB) forget_calls={}", d[1], d[2] >> 10, d[0]);
+    if !probes {
+        return format!("{forgot} again=- seen=-");
+    }
+    // The classes' (textures, bytes) pairs: le2, le30, le600, older, addr, fresh, same, diff.
+    let pair = |class: usize| (d[3 + 2 * class], d[4 + 2 * class]);
+    let field = |name: &str, (n, bytes): (u64, u64)| format!("{name}={n}({}KiB)", bytes >> 10);
+    let key = (0..4).map(pair).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let again = [
+        field("key", key),
+        field("le2", pair(0)),
+        field("le30", pair(1)),
+        field("le600", pair(2)),
+        field("addr", pair(4)),
+        field("fresh", pair(5)),
+        field("same", pair(6)),
+        field("diff", pair(7)),
+    ]
+    .join(" ");
+    format!(
+        "{forgot} again=[{again}] seen=[first={}/{}KiB re={}/{}KiB zero={}KiB]",
+        d[19] >> 10,
+        d[20] >> 10,
+        d[21] >> 10,
+        d[22] >> 10,
+        d[23] >> 10
     )
 }
 
@@ -1146,7 +1231,14 @@ mod tests {
         let adds = [
             3900, 3100, 12, 3, 3050, 800 << 10, 40, 5 << 10, 7, 2 << 10, 20, 2 << 10, 15, 1 << 10, 1, 100, 3200, 110, 64, 9000,
             805 << 10, 3000, 7,
+            // forgot: calls, textures, bytes.
+            3300, 3000, 900 << 10,
+            // again: le2, le30, le600, older, addr, fresh, same, diff (textures or subresources, bytes).
+            2000, 500 << 10, 300, 90 << 10, 40, 9 << 10, 5, 1 << 10, 60, 30 << 10, 700, 170 << 10, 9000, 550 << 10, 80, 12 << 10,
+            // seen: first seen / total, re seen / total, zero.
+            600 << 10, 800 << 10, 1 << 10, 5 << 10, 77 << 10,
         ];
+        assert_eq!(adds.len(), UPLOAD_COUNTS);
         for (i, add) in adds.into_iter().enumerate() {
             now[i] += add;
         }
@@ -1154,15 +1246,18 @@ mod tests {
             upload_text(&now, &before, Some(&lead_text(&mut [900, 3, 40, 12], 5))),
             "[visit=3900 new=3100(tracked=12 part=3) lead_ms=3/12/900(n=4 unk=5) first=3050(800KiB) re=40(5KiB) \
              re_mip=7(2KiB) re_fill=20(2KiB) re_dirty=15(1KiB) re_sum=1(0KiB) full:work=3200 false=110 untrk=64 \
-             cmds=9000(805KiB) track=3000 detach=7]"
+             cmds=9000(805KiB) track=3000 detach=7 forgot=3000(900KiB) forget_calls=3300 \
+             again=[key=2345(600KiB) le2=2000(500KiB) le30=300(90KiB) le600=40(9KiB) addr=60(30KiB) fresh=700(170KiB) \
+             same=9000(550KiB) diff=80(12KiB)] seen=[first=600/800KiB re=1/5KiB zero=77KiB]]"
         );
-        // The probes off: the three fields stay, in place, without a number.
+        // The probes off: their fields stay, in place, without a number; `forgot` is counted all the same.
         assert_eq!(
             upload_text(&now, &before, None),
             "[visit=3900 new=3100(tracked=- part=-) lead_ms=- first=3050(800KiB) re=40(5KiB) \
              re_mip=7(2KiB) re_fill=20(2KiB) re_dirty=15(1KiB) re_sum=1(0KiB) full:work=3200 false=110 untrk=64 \
-             cmds=9000(805KiB) track=3000 detach=7]"
+             cmds=9000(805KiB) track=3000 detach=7 forgot=3000(900KiB) forget_calls=3300 again=- seen=-]"
         );
+        assert_eq!(churn_text(&[0; UPLOAD_CHURN], false), "forgot=0(0KiB) forget_calls=0 again=- seen=-");
         assert_eq!(lead_text(&mut [], 0), "lead_ms=-");
         assert_eq!(lead_text(&mut [], 7), "lead_ms=-(n=0 unk=7)");
         assert_eq!(lead_text(&mut [8], 0), "lead_ms=8/8/8(n=1 unk=0)");

@@ -163,10 +163,15 @@ impl Reader<'_> {
     }
 }
 
+/// The bytes of the format's built-in constant tables (what
+/// [`Tables::builtin`] parses; an identity of the tables in use for a cache
+/// of decoded results).
+pub const BUILTIN_TABLES: &[u8] = include_bytes!("bcpack-tables.bin");
+
 impl Tables {
     /// The format's built-in constant tables (`bcpack-tables.bin`).
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::parse(BUILTIN_TABLES)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the

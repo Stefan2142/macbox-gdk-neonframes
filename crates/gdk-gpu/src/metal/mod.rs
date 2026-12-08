@@ -453,8 +453,9 @@ struct Presenting {
     sums: [u64; 9],
     report_ns: u64,
     /// mac: the upload pass's and the evictions' counters at the last
-    /// present, for the long-frame line's `up=` and `evict=`.
-    up: [u64; crate::diag_time::UPLOAD_COUNTS],
+    /// present, for the long-frame line's `up=` and `evict=` (`up`: `None`
+    /// before the first, read as zeros).
+    up: Option<[u64; crate::diag_time::UPLOAD_COUNTS]>,
     evict: [u64; 4],
     /// mac: the diag timers as read at the last present and at the last
     /// 5-second line (`crate::diag_time`).
@@ -579,7 +580,7 @@ impl Metal {
         let counts = queue::stats_timing_on().then(|| {
             let (up, evict) = (texture::upload_sums(), memory::evict_sums());
             // The frame's new textures' leads (taken at every present).
-            (up, std::mem::replace(&mut p.up, up), evict, std::mem::replace(&mut p.evict, evict), texture::take_leads())
+            (up, p.up.replace(up).unwrap_or([0; crate::diag_time::UPLOAD_COUNTS]), evict, std::mem::replace(&mut p.evict, evict), texture::take_leads())
         });
         // mac: the gap tracker's records since the last present, and the
         // gaps that ended in this frame (every present, so the

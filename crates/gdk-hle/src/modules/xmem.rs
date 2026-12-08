@@ -746,6 +746,13 @@ thread_local! {
     static REPORTED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// The title addresses this thread's writes into physical pages reported
+/// since the last call (DirectStorage's tests).
+#[cfg(test)]
+pub(crate) fn take_reported() -> Vec<usize> {
+    REPORTED.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
 static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     Mutex::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.

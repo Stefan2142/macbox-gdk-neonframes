@@ -14,6 +14,10 @@
 //! in order: a status entry is written once every request enqueued before
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
+//!
+//! mac: with `MACBOX_DSTORAGE_MEMCACHE=1` (off by default) a BCPack request
+//! from a file whose decoded result is in memory ([`super::dscache`]) is
+//! written from there, through the same destination path as a decode.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -150,8 +154,25 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     } else {
         0
     };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, diag });
+    // mac: the in-memory cache of decoded results (`MACBOX_DSTORAGE_MEMCACHE`,
+    // [`super::dscache`]): the file's size and time, read once, here.
+    let cache = if super::dscache::on() { cache_file_id(&name, &file) } else { None };
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, diag, cache });
     put(out, file)
+}
+
+/// mac: the cache's identity of a file the title opened (its normalised
+/// path, size and last write time), `None` if the host cannot say: its
+/// requests are then never cached.
+fn cache_file_id(name: &str, file: &std::fs::File) -> Option<super::dscache::FileId> {
+    use std::os::windows::fs::MetadataExt;
+    match file.metadata() {
+        Ok(meta) => Some(super::dscache::FileId::new(name, meta.file_size(), meta.last_write_time())),
+        Err(error) => {
+            tracing::warn!(path = name, %error, "dstorage memcache: no size or time for a file; its requests are not cached");
+            None
+        }
+    }
 }
 
 /// `(capacity, name, iid, out)`.
@@ -284,6 +305,9 @@ struct File {
     path: String,
     /// mac: the path's hash for the request log (0 with the log off).
     diag: u64,
+    /// mac: the file as the in-memory cache of decoded results knows it
+    /// (`None` with the cache off, or without a size and time).
+    cache: Option<super::dscache::FileId>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -573,6 +597,9 @@ fn work(scheduler: &'static Scheduler, worker: u32) {
         // mac: `MACBOX_DIAG_DS_REQUESTS`: a BCPack request's line.
         let is_bcpack = job.request.options & BCPACK != 0;
         let logged = is_bcpack && gdk_gpu::diag_ds::on();
+        // mac: `MACBOX_DIAG_DS_ALL=1`: every other request's line too (off:
+        // one relaxed load per request that is not BCPack).
+        let logged = logged || (!is_bcpack && gdk_gpu::diag_ds::all_on());
         if timed {
             gdk_gpu::diag_time::ds_request_begin();
         }
@@ -582,16 +609,34 @@ fn work(scheduler: &'static Scheduler, worker: u32) {
         let presented = if logged {
             DS_WRITTEN.with(|w| w.set((None, None)));
             DS_HASH_NS.with(|h| h.set(None));
+            CACHE_OUTCOME.with(|c| c.set(None));
             gdk_gpu::diag_ds::present_frame()
         } else {
             0
         };
+        if logged {
+            // mac: the line's `list` field, and its `cache` field of a
+            // request that is not BCPack with the cache on: never looked up
+            // (`execute` sets its own for a zlib-only one it looks up, with
+            // `MACBOX_DSTORAGE_MEMCACHE_ZLIB=1`).
+            LIST_CHANGED.with(|l| l.set(None));
+            if !is_bcpack && super::dscache::on() {
+                CACHE_OUTCOME.with(|c| c.set(Some(b'N')));
+            }
+        }
         let result = execute(&job.request);
         if logged {
             log_request(&job.request, worker, started, presented, timed, result);
         }
         if timed && is_bcpack {
             gdk_gpu::diag_ds::count_bcpack(u64::from(job.request.destination_size));
+        }
+        // mac: the 5-second line's zlib-only and plain requests (two relaxed
+        // adds; a plain one copies its source's bytes).
+        if timed && !is_bcpack {
+            let zlib = job.request.options & ZLIB != 0;
+            let bytes = if zlib { job.request.destination_size } else { job.request.source_size };
+            gdk_gpu::diag_ds::count_other(zlib, u64::from(bytes));
         }
         let done = timed.then(|| Done::new(&job));
         lanes = scheduler.lock();
@@ -1123,9 +1168,138 @@ thread_local! {
     /// mac: what this worker's request spent on its content hash (ns; the
     /// request log's `hash_us`), `None` when it hashed nothing.
     static DS_HASH_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// mac: what the in-memory cache did with this worker's request (the
+    /// request log's `cache` field: `H`, `M`, `S`, `R`, `F`, `C`, `N`; `None`: off),
+    /// a BCPack one's, or a zlib-only one's with `MACBOX_DSTORAGE_MEMCACHE_ZLIB=1`.
+    static CACHE_OUTCOME: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// mac: a cached result being written ([`deliver_cached`]): a page
+    /// write that fails then says so, and the request is decoded instead.
+    static DELIVERING_CACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// mac: how often [`into_destination`] read a late page list again
+    /// before writing it (set only then; [`deliver_cached`] clears it).
+    static LATE_REREADS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// mac: a finished BCPack request's line in the request log
+thread_local! {
+    /// mac: the page list this worker's request last read to write through
+    /// ([`used_list`]; kept only with the check on, [`list_check_on`]).
+    static LIST_USED: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// mac: [`check_list`]'s verdict on this worker's request (the request
+    /// log's `list` field): the entries that differ; `None`: not compared.
+    static LIST_CHANGED: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// mac: whether a page-list request's list is read again after its write
+/// ([`check_list`]): with the in-memory cache on (`MACBOX_DSTORAGE_MEMCACHE=1`:
+/// a hit reads the list much earlier than a decode does), or with the
+/// request log on (`MACBOX_DIAG_DS_REQUESTS`: the decode side's rate without
+/// the cache). Both off by default; two relaxed loads.
+#[inline]
+fn list_check_on() -> bool {
+    super::dscache::on() || gdk_gpu::diag_ds::on()
+}
+
+/// mac: `list`, as [`into_destination`] just read it to write through: kept
+/// (a copy into this thread's buffer) for [`check_list`], with the check on.
+fn used_list(list: Vec<usize>) -> Vec<usize> {
+    if list_check_on() {
+        let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerListCheck);
+        LIST_USED.with(|u| {
+            let mut used = u.borrow_mut();
+            used.clear();
+            used.extend_from_slice(&list);
+        });
+    }
+    list
+}
+
+/// mac: how two readings of a page list differ: the entries that differ and
+/// the first one's index; `None`: the same.
+fn list_difference(used: &[usize], now: &[usize]) -> Option<(u32, usize)> {
+    let first = used.iter().zip(now).position(|(a, b)| a != b)?;
+    Some((used[first..].iter().zip(&now[first..]).filter(|(a, b)| a != b).count() as u32, first))
+}
+
+/// mac: detection only, nothing is rewritten. A page-list request's
+/// destination has been written (`hit`: from the in-memory cache, else by a
+/// decode, an inflate or a plain copy): reads the title's page list again
+/// (as [`page_list`] does) and compares it with the list written through
+/// ([`used_list`]). The title writes a request's list after enqueueing it,
+/// and nothing else looks at the list after the write; a hit reads it much
+/// earlier than a decode does. A list that changed is counted
+/// (`list_changed_hit` / `list_changed_decode` in the 5-second line's
+/// `cache=[...]`; with the cache off, `list_changed_decode` in `ds=`), goes
+/// to the request log's `list` field, and is one warn line (at most one a
+/// second). With [`list_check_on`] only.
+fn check_list(request: &Request, len: usize, hit: bool) {
+    if request.options & PAGE_DESTINATION == 0 || !list_check_on() {
+        return;
+    }
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerListCheck);
+    let now = page_list(request, len);
+    // Not this request's list (it never read one to write through): no verdict.
+    let Some(changed) = LIST_USED.with(|u| {
+        let used = u.borrow();
+        (used.len() == now.len()).then(|| list_difference(&used, &now).map(|(differ, first)| (differ, first, used[first])))
+    }) else {
+        return;
+    };
+    LIST_CHANGED.with(|l| l.set(Some(changed.map_or(0, |c| c.0))));
+    let Some((differ, first, old)) = changed else {
+        return;
+    };
+    use gdk_gpu::diag_ds::{CACHE, CACHE_LIST_CHANGED_DECODE, CACHE_LIST_CHANGED_HIT};
+    let total = CACHE.add(if hit { CACHE_LIST_CHANGED_HIT } else { CACHE_LIST_CHANGED_DECODE }, 1);
+    // At most one line a second (ms since the first, plus one second).
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000;
+    let last = LAST.load(Ordering::Relaxed);
+    if ms.saturating_sub(last) < 1000 || LAST.compare_exchange(last, ms, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    tracing::warn!(
+        written = if hit { "cache hit" } else { "decode" },
+        total,
+        file = source_name(request),
+        file_offset = request.offset,
+        source_size = request.source_size,
+        intermediate_size = request.intermediate_size,
+        destination_size = request.destination_size,
+        options = format_args!("{:#x}", request.options),
+        page_offset = request.page_offset & 0xffff,
+        pages = now.len(),
+        differ,
+        first,
+        old_page = format_args!("{old:#x}"),
+        new_page = format_args!("{:#x}", now[first]),
+        "dstorage: a page list changed after its request was written through it (detection only; nothing rewritten)"
+    );
+}
+
+/// mac: the request log's content hash (`MACBOX_DIAG_DS_HASH=1`) of bytes
+/// the decode's own hashing does not see: `out`, what a cache hit delivered
+/// or what a request that is not BCPack produced. Timed as the decode's
+/// (`ds.worker.hash`, the log's `hash_us`). The caller asked the switches.
+fn hash_logged(out: &[u8]) {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerHash);
+    let at = std::time::Instant::now();
+    let hash = gdk_gpu::diag_ds::content_hash(out);
+    DS_HASH_NS.with(|h| h.set(Some(at.elapsed().as_nanos() as u64)));
+    DS_WRITTEN.with(|w| w.set((w.get().0, Some(hash))));
+}
+
+/// mac: `MACBOX_DIAG_DS_ALL=1` with `MACBOX_DIAG_DS_HASH=1`: the content
+/// hash of what a zlib-only or a plain request produced (`out`); else one
+/// or two relaxed loads.
+fn log_content(out: &[u8]) {
+    if gdk_gpu::diag_ds::all_on() && gdk_gpu::diag_ds::hash_on() {
+        hash_logged(out);
+    }
+}
+
+/// mac: a finished request's line in the request log (a BCPack one's; with
+/// `MACBOX_DIAG_DS_ALL=1` any request's)
 /// (`MACBOX_DIAG_DS_REQUESTS`, `gdk_gpu::diag_ds`): it began at `started`
 /// on the worker, with frame `presented` the last one shown; `timed`: the
 /// `ds.worker*` split was taken (timers on).
@@ -1177,6 +1351,8 @@ fn log_request(
         stages_ns,
         content,
         hash_ns: DS_HASH_NS.with(|h| h.get()),
+        cache: CACHE_OUTCOME.with(|c| c.get()),
+        list: LIST_CHANGED.with(|l| l.get()),
     }, started);
 }
 
@@ -1318,7 +1494,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, size, |out| read_into(request, out).map(|()| size).inspect(|_| log_content(out)))
+            .inspect(|()| check_list(request, size, false))
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
@@ -1326,6 +1503,55 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         None
     };
+    // mac: the in-memory cache of decoded results (`MACBOX_DSTORAGE_MEMCACHE=1`,
+    // [`super::dscache`]; off: one relaxed load per request that decodes). A
+    // hit is copied into the destination through the same path as a decode,
+    // without reading the source; a miss keeps a copy of what it decoded,
+    // if admitted (its key asked for often enough, `MACBOX_DSTORAGE_MEMCACHE_ADMIT`)
+    // and within the growth brake (`MACBOX_DSTORAGE_MEMCACHE_RAMP_MB_S`).
+    // BCPack requests (with or without zlib before), and with
+    // `MACBOX_DSTORAGE_MEMCACHE_ZLIB=1` zlib-only ones (no tables: 0).
+    let cached_as = if super::dscache::on() {
+        match tables {
+            Some((_, tables_id)) => Some(tables_id),
+            None => super::dscache::zlib_on().then_some(0),
+        }
+    } else {
+        None
+    };
+    let after = match cached_as {
+        Some(tables_id) => match look_up(request, tables_id) {
+            Cached::NotCacheable => {
+                CACHE_OUTCOME.with(|c| c.set(Some(b'N')));
+                AfterDecode::Nothing(None)
+            }
+            Cached::Miss(cache, key) => {
+                cache.counters().add(key.counter(gdk_gpu::diag_ds::CACHE_MISSES), 1);
+                CACHE_OUTCOME.with(|c| c.set(Some(b'M')));
+                AfterDecode::Keep(cache, key)
+            }
+            // A miss not kept (counted as first sight or ramp-skipped by the cache).
+            Cached::Unkept(cache, key, outcome) => {
+                cache.counters().add(key.counter(gdk_gpu::diag_ds::CACHE_MISSES), 1);
+                CACHE_OUTCOME.with(|c| c.set(Some(outcome)));
+                AfterDecode::Nothing(Some(cache))
+            }
+            Cached::Hit(cache, key, bytes) if cache.checking() => {
+                CACHE_OUTCOME.with(|c| c.set(Some(b'C')));
+                AfterDecode::Check(cache, key, bytes)
+            }
+            Cached::Hit(cache, key, bytes) => {
+                if deliver_cached(request, size, &bytes, cache, key.zlib()) {
+                    CACHE_OUTCOME.with(|c| c.set(Some(b'H')));
+                    return Ok(());
+                }
+                CACHE_OUTCOME.with(|c| c.set(Some(b'F')));
+                AfterDecode::Nothing(Some(cache))
+            }
+        },
+        _ => AfterDecode::Nothing(None),
+    };
+    let tables = tables.map(|(tables, _)| tables);
     let mut source_buf = None;
     let source: &[u8] = if options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `source_size` bytes until completion.
@@ -1344,9 +1570,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    // mac: the cache's copy of a miss's result, and a checked hit's verdict.
+    let (mut kept, mut same) = (None::<std::sync::Arc<[u8]>>, true);
+    let written = into_destination(request, size, |out| match tables {
         Some(tables) => {
-            let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerBcpack);
+            let t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerBcpack);
             // mac: timed (lanes, chunks, the two-thread path) with the timers
             // on, or for the request log.
             let logged = gdk_gpu::diag_ds::on();
@@ -1357,28 +1585,94 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 if let Some(at) = at {
                     BCPACK_NS.with(|t| t.set(at.elapsed().as_nanos() as u64));
                 }
-                // mac: `MACBOX_DIAG_DS_HASH`: the decoded bytes' hash, off the
-                // BCPack timer, before the request completes (nothing else
-                // reads or writes them until then): the buffer's on the copy
-                // path, the destination's own for a decode in place.
-                drop(_t);
-                if logged && gdk_gpu::diag_ds::hash_on() {
-                    // Timed apart (`ds.worker.hash`, the log's `hash_us`):
-                    // the hashing alone.
-                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerHash);
-                    let at = std::time::Instant::now();
-                    let hash = gdk_gpu::diag_ds::content_hash(out);
-                    DS_HASH_NS.with(|h| h.set(Some(at.elapsed().as_nanos() as u64)));
-                    DS_WRITTEN.with(|w| w.set((w.get().0, Some(hash))));
-                }
-                return Ok(out.len());
+            } else {
+                bcpack::decode(bc, source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
             }
-            bcpack::decode(bc, source, out, tables)
-                .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            drop(t);
+            // mac: `MACBOX_DIAG_DS_HASH`: the decoded bytes' hash, off the
+            // BCPack timer, before the request completes (nothing else
+            // reads or writes them until then): the buffer's on the copy
+            // path, the destination's own for a decode in place.
+            if logged && gdk_gpu::diag_ds::hash_on() {
+                // Timed apart (`ds.worker.hash`, the log's `hash_us`):
+                // the hashing alone.
+                let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerHash);
+                let at = std::time::Instant::now();
+                let hash = gdk_gpu::diag_ds::content_hash(out);
+                DS_HASH_NS.with(|h| h.set(Some(at.elapsed().as_nanos() as u64)));
+                DS_WRITTEN.with(|w| w.set((w.get().0, Some(hash))));
+            }
+            // mac: the cache's copy (a miss) or comparison (a checked hit), at
+            // the same point and for the same reason as the hash: the
+            // decoder's own bytes, which nothing else writes until the
+            // request completes (the destination's for a decode in place).
+            match &after {
+                AfterDecode::Keep(..) => {
+                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheKeep);
+                    kept = Some(std::sync::Arc::from(&*out));
+                }
+                AfterDecode::Check(cache, key, bytes) => {
+                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheCheck);
+                    same = cache.compare(key, bytes, out);
+                }
+                AfterDecode::Nothing(_) => {}
+            }
+            Ok(out.len())
         }
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
-    })?;
+        None => {
+            let n = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
+            log_content(&out[..n]);
+            // mac: a zlib-only request's copy for the cache (a miss) or
+            // comparison (a checked hit), as BCPack's above: the bytes just
+            // inflated into the destination itself (an address, or pages in
+            // place through a window) or into the buffer that then goes to
+            // scattered pages, which nothing else writes until the request
+            // completes. A stream that ends short of the destination is
+            // never kept (a hit writes the whole destination); in check
+            // mode it differs from the cached result.
+            match &after {
+                AfterDecode::Keep(..) if n == out.len() => {
+                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheKeep);
+                    kept = Some(std::sync::Arc::from(&*out));
+                }
+                AfterDecode::Check(cache, key, bytes) => {
+                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheCheck);
+                    same = cache.compare(key, bytes, &out[..n]);
+                }
+                AfterDecode::Keep(..) | AfterDecode::Nothing(_) => {}
+            }
+            Ok(n)
+        }
+    });
+    // mac: the page list read again, now the destination is written
+    // (detection only; nothing with an address destination or the check off).
+    if written.is_ok() {
+        check_list(request, size, false);
+    }
+    // mac: only a result that reached its destination is kept; a hit that
+    // decoded differently is dropped.
+    let cache = match after {
+        AfterDecode::Keep(cache, key) => {
+            if written.is_ok()
+                && let Some(kept) = kept
+            {
+                let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheKeep);
+                cache.insert(key, kept);
+            }
+            Some(cache)
+        }
+        AfterDecode::Check(cache, key, _) => {
+            if !same {
+                cache.remove(&key);
+            }
+            Some(cache)
+        }
+        AfterDecode::Nothing(cache) => cache,
+    };
+    if let Some(cache) = cache {
+        cache.report_due();
+    }
+    written?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1386,6 +1680,125 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// mac: what the in-memory cache has for a BCPack request (or with
+/// `MACBOX_DSTORAGE_MEMCACHE_ZLIB=1` a zlib-only one).
+enum Cached {
+    /// A memory source, a file without a size and time, or a destination
+    /// smaller than `MACBOX_DSTORAGE_MEMCACHE_MIN`.
+    NotCacheable,
+    /// A miss whose result is to be kept.
+    Miss(&'static super::dscache::Cache, super::dscache::Key),
+    /// A miss whose result is not kept: its key's first sight
+    /// (`MACBOX_DSTORAGE_MEMCACHE_ADMIT`; `S` in the request log) or the
+    /// growth brake (`MACBOX_DSTORAGE_MEMCACHE_RAMP_MB_S`; `R`).
+    Unkept(&'static super::dscache::Cache, super::dscache::Key, u8),
+    Hit(&'static super::dscache::Cache, super::dscache::Key, std::sync::Arc<[u8]>),
+}
+
+/// mac: what a decode does for the cache once it has decoded.
+enum AfterDecode {
+    /// Nothing (the cache off or not involved, or a hit decoded instead,
+    /// which still reports the totals now and then).
+    Nothing(Option<&'static super::dscache::Cache>),
+    /// A miss: keep a copy.
+    Keep(&'static super::dscache::Cache, super::dscache::Key),
+    /// A hit in check mode: compare with the cached bytes.
+    Check(&'static super::dscache::Cache, super::dscache::Key, std::sync::Arc<[u8]>),
+}
+
+/// mac: looks a BCPack request (or a zlib-only one, the caller has asked
+/// `MACBOX_DSTORAGE_MEMCACHE_ZLIB`) up in the in-memory cache (on). Only
+/// file sources are cached; `tables_id` names the tables in use (0 for a
+/// zlib-only request). The key's option bits tell the kinds apart: a
+/// zlib-only key's BC number is 0, a BCPack key's never is.
+fn look_up(request: &Request, tables_id: u64) -> Cached {
+    let Some(cache) = super::dscache::cache() else {
+        return Cached::NotCacheable;
+    };
+    if request.options & MEMORY_SOURCE != 0 || !cache.wants(request.destination_size as usize) {
+        return Cached::NotCacheable;
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let Some(file) = &unsafe { &*request.source.cast::<Instance<File>>() }.state.cache else {
+        return Cached::NotCacheable;
+    };
+    let key = super::dscache::Key::new(
+        file,
+        request.offset,
+        request.source_size,
+        if request.options & ZLIB != 0 { request.intermediate_size } else { 0 },
+        request.destination_size,
+        request.options & (ZLIB | BCPACK),
+        tables_id,
+    );
+    let found = {
+        let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheLookup);
+        cache.look(&key, request.destination_size as usize)
+    };
+    use super::dscache::Look;
+    match found {
+        Look::Hit(bytes) if bytes.len() == request.destination_size as usize => Cached::Hit(cache, key, bytes),
+        // Never kept so (the destination size is in the key): not served;
+        // kept anew (it was admitted once).
+        Look::Hit(_) => {
+            cache.remove(&key);
+            Cached::Miss(cache, key)
+        }
+        Look::Keep => Cached::Miss(cache, key),
+        Look::FirstSight => Cached::Unkept(cache, key, b'S'),
+        Look::Ramp => Cached::Unkept(cache, key, b'R'),
+    }
+}
+
+/// mac: writes a cached result (`bytes`, `len` of them) into the request's
+/// destination through [`into_destination`], as a decode would: the same
+/// write guard, page window or buffer and page write, and write report.
+/// False when it did not (counted as a fallback; the caller decodes): a
+/// page list that still names page 0 (the title has not filled it yet; a
+/// decode would give it its own time first, then 8 ms more, so the decode
+/// is what runs), or pages that could not be written. `zlib`: a zlib-only
+/// request's result (its kind's counters; its content hash with the request
+/// log of every kind, as its inflate's).
+fn deliver_cached(request: &Request, len: usize, bytes: &[u8], cache: &super::dscache::Cache, zlib: bool) -> bool {
+    use gdk_gpu::diag_ds::{CACHE_FALLBACKS, CACHE_HIT_BYTES, CACHE_HITS, CACHE_LATE_WAITS, cache_kind};
+    let counters = cache.counters();
+    if request.options & PAGE_DESTINATION != 0 && page_list(request, len).contains(&0) {
+        counters.add(cache_kind(CACHE_FALLBACKS, zlib), 1);
+        return false;
+    }
+    LATE_REREADS.with(|r| r.set(0));
+    DELIVERING_CACHED.with(|d| d.set(true));
+    let written = into_destination(request, len, |out| {
+        let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerCacheHit);
+        out.copy_from_slice(bytes);
+        // mac: `MACBOX_DIAG_DS_HASH`: the hit's content hash in the request
+        // log, of the bytes delivered, read back after the copy from where
+        // a decode's are hashed: the destination itself (an address, or
+        // pages written in place through a window), or the buffer that then
+        // goes to scattered pages. Off the hit's timer.
+        drop(_t);
+        if zlib {
+            log_content(out);
+        } else if gdk_gpu::diag_ds::on() && gdk_gpu::diag_ds::hash_on() {
+            hash_logged(out);
+        }
+        Ok(out.len())
+    });
+    DELIVERING_CACHED.with(|d| d.set(false));
+    if written.is_err() {
+        counters.add(cache_kind(CACHE_FALLBACKS, zlib), 1);
+        return false;
+    }
+    // mac: the page list read again after the write (detection only).
+    check_list(request, len, true);
+    if LATE_REREADS.with(|r| r.get()) > 0 {
+        counters.add(CACHE_LATE_WAITS, 1);
+    }
+    counters.add(cache_kind(CACHE_HITS, zlib), 1);
+    counters.add(cache_kind(CACHE_HIT_BYTES, zlib), len as u64);
+    true
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1400,13 +1813,14 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
         })
 }
 
-/// The BCPack format's constant tables, parsed once for the process. If
+/// The BCPack format's constant tables, parsed once for the process, with
+/// an identity of their bytes for the in-memory cache (0 with it off). If
 /// they do not parse every BCPack request fails: one warning, then debug.
-fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
-    static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
+fn bcpack_tables() -> Result<(&'static Tables, u64), HRESULT> {
+    static TABLES: OnceLock<Result<(Tables, u64), String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     match TABLES.get_or_init(load_bcpack_tables) {
-        Ok(tables) => Ok(tables),
+        Ok((tables, id)) => Ok((tables, *id)),
         Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
             tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
             Err(E_NOTIMPL)
@@ -1418,16 +1832,24 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
+/// mac: the in-memory cache's identity of the tables parsed from `bytes`
+/// (blake3's first 8 bytes; 0 with the cache off, which never asks).
+fn tables_id(bytes: &[u8]) -> u64 {
+    if super::dscache::on() { gdk_gpu::diag_ds::content_hash(bytes) } else { 0 }
+}
+
 /// Load BCPack constant tables from `MACBOX_BCPACK_TABLES` if set, otherwise
 /// use the built-in format constant tables bundled in `gdk-formats`.
 #[cfg(not(test))]
-fn load_bcpack_tables() -> Result<Tables, String> {
+fn load_bcpack_tables() -> Result<(Tables, u64), String> {
     if let Some(path) = std::env::var_os("MACBOX_BCPACK_TABLES").filter(|v| !v.is_empty()) {
         let bytes = std::fs::read(&path)
             .map_err(|e| format!("reading {}: {e}", std::path::Path::new(&path).display()))?;
-        return Tables::parse(&bytes).map_err(|e| format!("parsing BCPack tables: {e}"));
+        let tables = Tables::parse(&bytes).map_err(|e| format!("parsing BCPack tables: {e}"))?;
+        return Ok((tables, tables_id(&bytes)));
     }
-    Tables::builtin().map_err(|e| format!("parsing built-in BCPack tables: {e}"))
+    let tables = Tables::builtin().map_err(|e| format!("parsing built-in BCPack tables: {e}"))?;
+    Ok((tables, tables_id(bcpack::BUILTIN_TABLES)))
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1440,12 +1862,12 @@ fn use_bcpack_tables(dir: std::path::PathBuf) {
 }
 
 #[cfg(test)]
-fn load_bcpack_tables() -> Result<Tables, String> {
+fn load_bcpack_tables() -> Result<(Tables, u64), String> {
     let dir = BCPACK_DIR
         .get()
         .ok_or("no folder set for the test tables")?;
     let bytes = std::fs::read(dir.join("tables.bin")).map_err(|e| e.to_string())?;
-    Tables::parse(&bytes).map_err(|e| e.to_string())
+    Ok((Tables::parse(&bytes).map_err(|e| e.to_string())?, tables_id(&bytes)))
 }
 
 /// A buffer for one request (a source read from a file, zlib's output on
@@ -1577,15 +1999,10 @@ fn into_destination(
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
-    let count = (offset + len).div_ceil(PAGE);
     // The title's page list, copied: the title may still be filling it
     // (below), so each attempt is judged by the list it wrote through, not
     // by a later read of it.
-    let list = || {
-        // SAFETY: the title passes a page number per 64 KiB of destination,
-        // which holds at least `len` bytes from `offset`.
-        unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), count) }.to_vec()
-    };
+    let list = || used_list(page_list(request, len));
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     let window = {
@@ -1619,6 +2036,7 @@ fn into_destination(
         std::thread::sleep(std::time::Duration::from_millis(1));
         pages = list();
         if !pages.contains(&0) && super::xmem::write_physical(&pages, offset, &data[..n]) {
+            LATE_REREADS.with(|r| r.set(rereads));
             let late = LATE_LISTS.fetch_add(1, Ordering::Relaxed) + 1;
             if late.is_power_of_two() {
                 tracing::info!(
@@ -1632,6 +2050,20 @@ fn into_destination(
     }
     // `still_empty`: the list still named page 0 after the last read;
     // else the pages it names could not be written.
+    if DELIVERING_CACHED.with(|d| d.get()) {
+        // mac: a cached result (`deliver_cached`): decoded instead.
+        tracing::warn!(
+            offset,
+            len,
+            pages = pages.len(),
+            still_empty = pages.contains(&0),
+            rereads,
+            file = source_name(request),
+            file_offset = request.offset,
+            "dstorage memcache: a cached result's physical pages could not be written; decoding it instead"
+        );
+        return Err(E_INVALIDARG);
+    }
     tracing::warn!(
         offset,
         len,
@@ -1646,6 +2078,16 @@ fn into_destination(
         "dstorage: a destination's physical pages could not be written; its request fails"
     );
     Err(E_INVALIDARG)
+}
+
+/// The title's page list for the first `len` bytes of a page destination
+/// (a page number per 64 KiB from its offset into the first page), copied.
+fn page_list(request: &Request, len: usize) -> Vec<usize> {
+    let offset = (request.page_offset & 0xffff) as usize;
+    let count = (offset + len).div_ceil(PAGE);
+    // SAFETY: the title passes a page number per 64 KiB of destination,
+    // which holds at least `len` bytes from `offset`.
+    unsafe { std::slice::from_raw_parts(request.destination.cast::<usize>(), count) }.to_vec()
 }
 
 /// The file a request reads, as the title named it, or "memory".
@@ -2187,6 +2629,399 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// mac: the in-memory cache of decoded results (on in tests with
+    /// zlib-only caching, BCPack in 64 MiB of its own with its default
+    /// admission 1): a key's first miss keeps the decode, a hit writes it through the same paths as a
+    /// decode (an address; pages through a window, with their write report;
+    /// pages through a buffer), an unfilled page list makes a hit decode
+    /// instead, and check mode delivers the decode, counting a difference.
+    /// Requests run on this thread (`execute`), so the outcome is this
+    /// thread's; counters are shared with the other tests, so only grow.
+    #[test]
+    fn memcache_hits_go_through_the_destination_path() {
+        use gdk_gpu::diag_ds::{CACHE_CHECKED, CACHE_FALLBACKS, CACHE_HITS, CACHE_MISMATCHES};
+        use crate::modules::xmem;
+        let _switches = cache_switches();
+        with_test_tables();
+        let cache = super::super::dscache::cache().expect("the cache is on in tests");
+        let counters = cache.counters();
+        let outcome = || CACHE_OUTCOME.with(|c| c.get());
+        let mut contents = pattern(100);
+        contents.extend_from_slice(&BC4_STREAM);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+
+        // An address: a miss (kept at its first request), then hits with
+        // the same bytes.
+        let mut out = [0u8; 16];
+        let r = request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88);
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'M'));
+        assert_eq!(out, bc4_blocks());
+        out = [0; 16];
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'H'));
+        assert_eq!(out, bc4_blocks());
+        let hits = counters.get(CACHE_HITS);
+        out = [0; 16];
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'H'));
+        assert_eq!(out, bc4_blocks());
+        assert!(counters.get(CACHE_HITS) > hits);
+        // zlib before BCPack: its own key (the intermediate size in it).
+        let mut z = request(ZLIB | 4 << 1, out.as_mut_ptr().cast(), 16, file, 188, packed.len());
+        z.intermediate_size = BC4_STREAM.len() as u32;
+        for expected in *b"MHH" {
+            out = [0; 16];
+            assert_eq!(execute(&z), Ok(()));
+            assert_eq!((outcome(), out), (Some(expected), bc4_blocks()));
+        }
+        // A memory source is never looked up.
+        let m = request(4 << 1 | MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, BC4_STREAM.as_ptr().cast(), 0, 88);
+        assert_eq!(execute(&m), Ok(()));
+        assert_eq!((outcome(), out), (Some(b'N'), bc4_blocks()));
+
+        // Pages in one run: written in place through a window, and reported
+        // where the title shows them.
+        let allocate = || {
+            let (mut page, mut given) = ([0usize; 1], 1);
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut given, page.as_mut_ptr()), 1);
+            page[0]
+        };
+        let reserve = |n: usize| {
+            let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), n * PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+            assert!(!at.is_null());
+            at
+        };
+        let mut one = [allocate()];
+        let shown = reserve(1);
+        assert_eq!(xmem::XMemMapPhysicalPages(shown, 1, one.as_ptr()), shown);
+        let p = request(4 << 1 | PAGE_DESTINATION, one.as_mut_ptr().cast(), 16, file, 100, 88);
+        let _ = xmem::take_reported();
+        assert_eq!(execute(&p), Ok(()));
+        assert_eq!(outcome(), Some(b'H'));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { std::slice::from_raw_parts(shown.cast::<u8>(), 16) }, bc4_blocks());
+        assert_eq!(xmem::take_reported(), [shown as usize]);
+        // Pages of two allocations: through a buffer, reported for both.
+        let mut two = [allocate(), allocate()];
+        let shown = reserve(2);
+        assert_eq!(xmem::XMemMapPhysicalPages(shown, 2, two.as_ptr()), shown);
+        let mut p = request(4 << 1 | PAGE_DESTINATION, two.as_mut_ptr().cast(), 16, file, 100, 88);
+        p.page_offset = (PAGE - 8) as u64;
+        assert_eq!(execute(&p), Ok(()));
+        assert_eq!(outcome(), Some(b'H'));
+        // SAFETY: both pages are mapped read-write.
+        assert_eq!(unsafe { std::slice::from_raw_parts(shown.cast::<u8>().add(PAGE - 8), 16) }, bc4_blocks());
+        let mut reported = xmem::take_reported();
+        reported.sort_unstable();
+        assert_eq!(reported, [shown as usize, shown as usize + PAGE]);
+
+        // A page list the title has not filled yet: the hit decodes instead,
+        // which waits for the list as a decode does. Never filled: it fails
+        // as a decode does.
+        let fallbacks = counters.get(CACHE_FALLBACKS);
+        let mut never = [0usize; 1];
+        let p = request(4 << 1 | PAGE_DESTINATION, never.as_mut_ptr().cast(), 16, file, 100, 88);
+        assert_eq!(execute(&p), Err(E_INVALIDARG));
+        assert_eq!(outcome(), Some(b'F'));
+        assert!(counters.get(CACHE_FALLBACKS) > fallbacks);
+        // Filled a little later: written either way (a hit if the list was
+        // filled before the request looked, else a decode).
+        let first = reserve(1);
+        assert_eq!(xmem::XMemMapPhysicalPages(first, 1, one.as_ptr()), first);
+        // SAFETY: mapped read-write.
+        unsafe { std::ptr::write_bytes(first.cast::<u8>(), 0, 16) };
+        let late = Box::leak(Box::new([0usize; 1]));
+        let at = std::ptr::from_mut(late) as usize;
+        let page = one[0];
+        let p = request(4 << 1 | PAGE_DESTINATION, late.as_mut_ptr().cast(), 16, file, 100, 88);
+        let filler = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(2));
+            // SAFETY: the leaked list, alive for the whole test.
+            unsafe { std::ptr::write_volatile(at as *mut usize, page) };
+        });
+        assert_eq!(execute(&p), Ok(()));
+        filler.join().unwrap();
+        assert!(matches!(outcome(), Some(b'F' | b'H')), "{:?}", outcome());
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { std::slice::from_raw_parts(first.cast::<u8>(), 16) }, bc4_blocks());
+
+        // Check mode: the decode is delivered and compared; a cached result
+        // that differs is counted, not delivered, and dropped.
+        let (checked, mismatches) = (counters.get(CACHE_CHECKED), counters.get(CACHE_MISMATCHES));
+        // SAFETY: a file object we created and still hold.
+        let id = unsafe { &*file.cast::<Instance<File>>() }.state.cache.clone().expect("a size and time");
+        let (_, tables_id) = bcpack_tables().unwrap();
+        let key = super::super::dscache::Key::new(&id, 100, 88, 0, 16, 4 << 1, tables_id);
+        cache.remove(&key);
+        assert!(cache.insert(key.clone(), vec![0xee; 16].into()));
+        cache.set_checking(true);
+        out = [0; 16];
+        let checked_result = execute(&r);
+        cache.set_checking(false);
+        assert_eq!(checked_result, Ok(()));
+        assert_eq!((outcome(), out), (Some(b'C'), bc4_blocks()));
+        assert!(counters.get(CACHE_CHECKED) > checked);
+        assert!(counters.get(CACHE_MISMATCHES) > mismatches);
+        assert!(cache.get(&key).is_none(), "dropped");
+        // Decoded again and kept again; then served.
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'M'));
+        out = [0; 16];
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!((outcome(), out), (Some(b'H'), bc4_blocks()));
+
+        // mac: a miss into a page list keeps what it decoded, on both page
+        // paths: in place through a window (the bytes copied from the pages
+        // themselves) and through a buffer. Another file: its own keys.
+        let (_dir2, file2) = file_with(&contents);
+        // SAFETY: a file object we created and still hold.
+        let id2 = unsafe { &*file2.cast::<Instance<File>>() }.state.cache.clone().expect("a size and time");
+        let key2 = super::super::dscache::Key::new(&id2, 100, 88, 0, 16, 4 << 1, tables_id);
+        // SAFETY: pages mapped read-write for the whole test.
+        let window_bytes = || unsafe { std::slice::from_raw_parts_mut(first.cast::<u8>(), 16) };
+        // SAFETY: as above, both pages.
+        let buffer_bytes = || unsafe { std::slice::from_raw_parts_mut(shown.cast::<u8>().add(PAGE - 8), 16) };
+        let in_window = request(4 << 1 | PAGE_DESTINATION, one.as_mut_ptr().cast(), 16, file2, 100, 88);
+        let mut in_buffer = request(4 << 1 | PAGE_DESTINATION, two.as_mut_ptr().cast(), 16, file2, 100, 88);
+        in_buffer.page_offset = (PAGE - 8) as u64;
+        window_bytes().fill(0);
+        assert_eq!(execute(&in_window), Ok(()));
+        assert_eq!((outcome(), &*window_bytes()), (Some(b'M'), &bc4_blocks()[..]));
+        assert_eq!(cache.get(&key2).as_deref(), Some(&bc4_blocks()[..]), "kept as decoded (in place)");
+        cache.remove(&key2);
+        buffer_bytes().fill(0);
+        assert_eq!(execute(&in_buffer), Ok(()));
+        assert_eq!((outcome(), &*buffer_bytes()), (Some(b'M'), &bc4_blocks()[..]));
+        assert_eq!(cache.get(&key2).as_deref(), Some(&bc4_blocks()[..]), "kept as decoded (through a buffer)");
+
+        // mac: check mode on a page list: the decode goes to the pages, a
+        // cached result that differs is counted and dropped (in place), and
+        // one that matches stays (through a buffer).
+        let (checked, mismatches) = (counters.get(CACHE_CHECKED), counters.get(CACHE_MISMATCHES));
+        cache.remove(&key2);
+        assert!(cache.insert(key2.clone(), vec![0xee; 16].into()));
+        window_bytes().fill(0);
+        buffer_bytes().fill(0);
+        cache.set_checking(true);
+        let wrong = (execute(&in_window), outcome(), cache.get(&key2).is_none());
+        let kept_again = (execute(&in_buffer), outcome());
+        let mismatches_then = counters.get(CACHE_MISMATCHES);
+        let right = (execute(&in_window), outcome(), cache.get(&key2).is_some());
+        cache.set_checking(false);
+        assert_eq!(wrong, (Ok(()), Some(b'C'), true), "a wrong entry: checked, dropped");
+        assert!(mismatches_then > mismatches);
+        assert_eq!(kept_again, (Ok(()), Some(b'M')));
+        assert_eq!(right, (Ok(()), Some(b'C'), true), "a right entry: checked, kept");
+        assert!(counters.get(CACHE_CHECKED) >= checked + 2);
+        assert_eq!((&*window_bytes(), &*buffer_bytes()), (&bc4_blocks()[..], &bc4_blocks()[..]));
+
+        // mac: the page list read again after the write (detection only). A
+        // list left alone gives the verdict "same"; one the title changed
+        // after the write is counted, apart for hits and decodes.
+        use gdk_gpu::diag_ds::{CACHE, CACHE_LIST_CHANGED_DECODE, CACHE_LIST_CHANGED_HIT};
+        assert_eq!(list_difference(&[5, 6, 7], &[5, 6, 7]), None);
+        assert_eq!(list_difference(&[5, 6, 7, 8], &[5, 9, 7, 1]), Some((2, 1)));
+        LIST_CHANGED.with(|l| l.set(None));
+        assert_eq!(execute(&in_window), Ok(()));
+        assert_eq!((outcome(), LIST_CHANGED.with(|l| l.get())), (Some(b'H'), Some(0)));
+        let (on_hits, on_decodes) = (CACHE.get(CACHE_LIST_CHANGED_HIT), CACHE.get(CACHE_LIST_CHANGED_DECODE));
+        let list = in_window.destination.cast::<usize>();
+        // SAFETY: the request's one-entry page list (`one`), alive here.
+        let page = unsafe { list.replace(two[0]) };
+        check_list(&in_window, 16, true);
+        assert_eq!(LIST_CHANGED.with(|l| l.get()), Some(1));
+        check_list(&in_window, 16, false);
+        // SAFETY: as above.
+        unsafe { list.write(page) };
+        assert!(CACHE.get(CACHE_LIST_CHANGED_HIT) > on_hits);
+        assert!(CACHE.get(CACHE_LIST_CHANGED_DECODE) > on_decodes);
+        // An address destination has no list: no verdict.
+        LIST_CHANGED.with(|l| l.set(None));
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(LIST_CHANGED.with(|l| l.get()), None);
+    }
+
+    /// mac: the tests that turn the cache's process-wide switches (check
+    /// mode, zlib-only caching) run one at a time.
+    fn cache_switches() -> MutexGuard<'static, ()> {
+        static SWITCHES: Mutex<()> = Mutex::new(());
+        SWITCHES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// mac: zlib-only requests in the in-memory cache
+    /// (`MACBOX_DSTORAGE_MEMCACHE_ZLIB=1`, on in tests, with its default
+    /// admission 2): a key's first request is inflated and not kept (first
+    /// sight), its second keeps the inflate, its third is a hit; a hit
+    /// writes it through the same paths as an inflate (an
+    /// address; pages in place through a window; pages through a buffer),
+    /// from a miss on either path; the page list is read again after a hit;
+    /// check mode delivers the inflate and drops a cached result that
+    /// differs; memory sources and streams that end short are not kept; with
+    /// the switch off nothing zlib-only is looked up or kept. Requests run
+    /// on this thread (`execute`), so the outcome is this thread's.
+    #[test]
+    fn memcache_zlib_only_requests() {
+        use gdk_gpu::diag_ds::{
+            CACHE_SEEN_KEYS, CACHE_ZLIB_CHECKED, CACHE_ZLIB_FIRST_SIGHT, CACHE_ZLIB_HIT_BYTES, CACHE_ZLIB_HITS,
+            CACHE_ZLIB_MISMATCHES, CACHE_ZLIB_MISSES,
+        };
+        use super::super::dscache::Key;
+        use crate::modules::xmem;
+        let _switches = cache_switches();
+        let cache = super::super::dscache::cache().expect("the cache is on in tests");
+        assert!(cache.zlib(), "zlib-only caching is on in tests");
+        let counters = cache.counters();
+        let outcome = || CACHE_OUTCOME.with(|c| c.get());
+        let plain = pattern(2 * PAGE + 100);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut contents = pattern(1000);
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        // SAFETY: a file object we created and still hold.
+        let id = unsafe { &*file.cast::<Instance<File>>() }.state.cache.clone().expect("a size and time");
+        let key = Key::new(&id, 1000, packed.len() as u32, 0, plain.len() as u32, ZLIB, 0);
+        assert!(key.zlib());
+
+        // An address: the first request is inflated and not kept (first
+        // sight), the second is a miss whose inflate is kept, the third a
+        // hit with the same bytes.
+        let mut out = vec![0u8; plain.len()];
+        let r = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), file, 1000, packed.len());
+        let (hits, misses, hit_bytes) =
+            (counters.get(CACHE_ZLIB_HITS), counters.get(CACHE_ZLIB_MISSES), counters.get(CACHE_ZLIB_HIT_BYTES));
+        let first_sight = counters.get(CACHE_ZLIB_FIRST_SIGHT);
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'S'));
+        assert!(out == plain);
+        assert!(cache.get(&key).is_none(), "first sight: not kept");
+        assert!(counters.get(CACHE_ZLIB_FIRST_SIGHT) > first_sight);
+        assert!(counters.get(CACHE_ZLIB_MISSES) > misses);
+        assert!(counters.get(CACHE_SEEN_KEYS) > 0);
+        out.fill(0);
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'M'));
+        assert!(out == plain);
+        assert_eq!(cache.get(&key).as_deref(), Some(&plain[..]), "kept at the second request (an address)");
+        out.fill(0);
+        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(outcome(), Some(b'H'));
+        assert!(out == plain);
+        assert!(counters.get(CACHE_ZLIB_HITS) > hits);
+        assert!(counters.get(CACHE_ZLIB_HIT_BYTES) >= hit_bytes + plain.len() as u64);
+        // The same file range under BCPack options is another key.
+        assert!(cache.get(&Key::new(&id, 1000, packed.len() as u32, 0, plain.len() as u32, ZLIB | 4 << 1, 0)).is_none());
+
+        // Pages: one allocation's in order (in place through a window), and
+        // pages of two (through a buffer), both from 50 bytes into the first.
+        let allocate = |n: usize| {
+            let (mut pages, mut given) = (vec![0usize; n], n);
+            assert_eq!(xmem::XMemAllocatePhysicalPages(0, &mut given, pages.as_mut_ptr()), 1);
+            pages
+        };
+        let view = |pages: &[usize]| {
+            let at = xmem::XMemVirtualAlloc(std::ptr::null_mut(), 3 * PAGE, 0x2000 | 0x2040_0000, 0, 0x04);
+            assert!(!at.is_null());
+            assert_eq!(xmem::XMemMapPhysicalPages(at, 3, pages.as_ptr()), at);
+            // SAFETY: three pages mapped read-write for the rest of the test.
+            unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), 3 * PAGE) }
+        };
+        let (b, c) = (allocate(2), allocate(1));
+        let mut in_place = allocate(3);
+        let mut scattered = vec![b[0], b[1], c[0]];
+        let (window, buffer) = (view(&in_place), view(&scattered));
+        let mut w = request(ZLIB | PAGE_DESTINATION, in_place.as_mut_ptr().cast(), plain.len(), file, 1000, packed.len());
+        let mut s = request(ZLIB | PAGE_DESTINATION, scattered.as_mut_ptr().cast(), plain.len(), file, 1000, packed.len());
+        w.page_offset = 50;
+        s.page_offset = 50;
+        let written = |v: &[u8]| v[..50].iter().all(|&x| x == 0) && v[50..50 + plain.len()] == plain[..];
+        // Hits on both paths (the entry from the address's miss); the page
+        // list read again after each, unchanged; reported for the title.
+        for (r, v) in [(&w, &mut *window), (&s, &mut *buffer)] {
+            v.fill(0);
+            LIST_CHANGED.with(|l| l.set(None));
+            let _ = xmem::take_reported();
+            assert_eq!(execute(r), Ok(()));
+            assert_eq!((outcome(), LIST_CHANGED.with(|l| l.get())), (Some(b'H'), Some(0)));
+            assert!(written(v));
+            assert!(!xmem::take_reported().is_empty());
+        }
+        // Misses on both paths keep what they inflated (the pages themselves
+        // through a window; the buffer), and a hit serves it.
+        for window_first in [true, false] {
+            let (miss, hit) = if window_first { (&w, &s) } else { (&s, &w) };
+            cache.remove(&key);
+            window.fill(0);
+            buffer.fill(0);
+            assert_eq!(execute(miss), Ok(()));
+            assert_eq!(outcome(), Some(b'M'));
+            assert_eq!(cache.get(&key).as_deref(), Some(&plain[..]), "kept as inflated (pages)");
+            assert_eq!(execute(hit), Ok(()));
+            assert_eq!(outcome(), Some(b'H'));
+            assert!(written(window) && written(buffer));
+        }
+
+        // Check mode: the inflate is delivered and compared; a cached result
+        // that differs is counted and dropped (an address), one that
+        // matches stays (pages through a buffer).
+        let (checked, mismatches) = (counters.get(CACHE_ZLIB_CHECKED), counters.get(CACHE_ZLIB_MISMATCHES));
+        cache.remove(&key);
+        assert!(cache.insert(key.clone(), vec![0xee; plain.len()].into()));
+        cache.set_checking(true);
+        out.fill(0);
+        let wrong = (execute(&r), outcome(), cache.get(&key).is_none(), out == plain);
+        let kept_again = (execute(&r), outcome());
+        buffer.fill(0);
+        let right = (execute(&s), outcome(), cache.get(&key).is_some(), written(buffer));
+        cache.set_checking(false);
+        assert_eq!(wrong, (Ok(()), Some(b'C'), true, true), "a wrong entry: checked, dropped, the inflate delivered");
+        assert_eq!(kept_again, (Ok(()), Some(b'M')));
+        assert_eq!(right, (Ok(()), Some(b'C'), true, true), "a right entry: checked, kept");
+        assert!(counters.get(CACHE_ZLIB_CHECKED) >= checked + 2);
+        assert!(counters.get(CACHE_ZLIB_MISMATCHES) > mismatches);
+
+        // A memory source is never looked up.
+        let mut m_out = vec![0u8; plain.len()];
+        let m = request(ZLIB | MEMORY_SOURCE, m_out.as_mut_ptr().cast(), plain.len(), packed.as_ptr().cast(), 0, packed.len());
+        assert_eq!(execute(&m), Ok(()));
+        assert_eq!(outcome(), Some(b'N'));
+        assert!(m_out == plain);
+        // A stream that ends short of its destination passes, unkept.
+        let mut long = vec![0u8; plain.len() + 100];
+        let l = request(ZLIB, long.as_mut_ptr().cast(), long.len(), file, 1000, packed.len());
+        let long_key = Key::new(&id, 1000, packed.len() as u32, 0, long.len() as u32, ZLIB, 0);
+        for expected in *b"SM" {
+            assert_eq!(execute(&l), Ok(()));
+            assert_eq!(outcome(), Some(expected));
+            assert!(long[..plain.len()] == plain[..]);
+            assert!(cache.get(&long_key).is_none(), "short: not kept");
+        }
+
+        // The switch off: a zlib-only request is neither looked up nor kept.
+        let (_dir2, file2) = file_with(&contents);
+        // SAFETY: a file object we created and still hold.
+        let id2 = unsafe { &*file2.cast::<Instance<File>>() }.state.cache.clone().expect("a size and time");
+        let key2 = Key::new(&id2, 1000, packed.len() as u32, 0, plain.len() as u32, ZLIB, 0);
+        let r2 = request(ZLIB, out.as_mut_ptr().cast(), plain.len(), file2, 1000, packed.len());
+        cache.set_zlib(false);
+        let mut off = Vec::new();
+        for _ in 0..2 {
+            out.fill(0);
+            CACHE_OUTCOME.with(|c| c.set(None));
+            off.push((execute(&r2), outcome(), cache.get(&key2).is_none(), out == plain));
+        }
+        cache.set_zlib(true);
+        assert_eq!(off, [(Ok(()), None, true, true); 2]);
+        // On again: the same request is its first sight, a miss, then a hit.
+        for expected in *b"SMH" {
+            out.fill(0);
+            assert_eq!(execute(&r2), Ok(()));
+            assert_eq!((outcome(), out == plain), (Some(expected), true));
+        }
     }
 
     #[test]

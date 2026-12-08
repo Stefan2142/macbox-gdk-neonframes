@@ -13,6 +13,7 @@ pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+pub(crate) mod dscache;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]

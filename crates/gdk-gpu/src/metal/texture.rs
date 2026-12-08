@@ -145,6 +145,11 @@ struct RefreshState {
     /// 1: all zeros / unmapped, >= 4: non-zero `hash_bytes`).
     page_hashes: Vec<u64>,
     unmapped: BTreeSet<usize>,
+    /// mac, `MACBOX_DIAG_UPLOAD_PROBES` only ([`probe_made`]; else 0 and
+    /// empty): its `again=` class plus one, and for a key forgotten before,
+    /// the hashes the forgotten texture had uploaded (until its first upload).
+    again: u8,
+    again_hashes: Box<[u64]>,
 }
 
 // SAFETY: the texture's memory address is only read; the handles are
@@ -189,6 +194,11 @@ fn texture_shard(memory: usize) -> &'static RwLock<Option<TextureShardMap>> {
 /// alive until overwritten or finished, and `Drop` defers Metal handle release
 /// via `memory::bury`.
 pub(crate) fn forget_at(memory: u64) {
+    // mac: the long-frame line's `forgot=` (plain counter adds).
+    let stats = super::queue::stats_timing_on();
+    if stats {
+        UP_FORGOT[0].fetch_add(1, Ordering::Relaxed);
+    }
     let keys = {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.as_mut().and_then(|m| m.remove(&(memory as usize)))
@@ -206,7 +216,7 @@ pub(crate) fn forget_at(memory: u64) {
                     kept.push(k);
                 } else if let Some(t) = m.remove(&k) {
                     t.evicted.store(true, Ordering::Release);
-                    evicted.push(t);
+                    evicted.push((k, t));
                 }
             }
         }
@@ -214,6 +224,13 @@ pub(crate) fn forget_at(memory: u64) {
     if !kept.is_empty() {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory as usize).or_default().extend(kept);
+    }
+    if stats && !evicted.is_empty() {
+        UP_FORGOT[1].fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        UP_FORGOT[2].fetch_add(evicted.iter().map(|(_, t)| t.est_bytes).sum(), Ordering::Relaxed);
+        if crate::diag_ds::probes_on() {
+            probe_forgotten(memory as usize, &evicted);
+        }
     }
     drop(evicted);
 }
@@ -646,7 +663,7 @@ pub(crate) fn take_leads() -> Option<String> {
 /// 5-second line takes its own deltas ([`take_upload_stats`]).
 pub(crate) fn upload_sums() -> [u64; crate::diag_time::UPLOAD_COUNTS] {
     let c = &UP_RE_CAUSE;
-    [
+    let pass: [u64; crate::diag_time::UPLOAD_PASS] = [
         &UP_VISIT_N,
         &UP_NEW_N,
         &UP_NEW_TRACKED_N,
@@ -671,7 +688,115 @@ pub(crate) fn upload_sums() -> [u64; crate::diag_time::UPLOAD_COUNTS] {
         &UP_TRACK_N,
         &UP_DETACH_N,
     ]
-    .map(|c| c.load(Ordering::Relaxed))
+    .map(|c| c.load(Ordering::Relaxed));
+    let churn = churn_sums();
+    std::array::from_fn(|i| if i < pass.len() { pass[i] } else { churn[i - pass.len()] })
+}
+
+/// mac: the churn counters that end the long-frame line's `up=`
+/// ([`crate::diag_time::churn_text`] has the fields and the order).
+/// [`forget_at`]'s calls, the textures they dropped and those textures'
+/// estimated bytes (plain adds with `MACBOX_METAL_STATS`).
+static UP_FORGOT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `MACBOX_DIAG_UPLOAD_PROBES` only: per `again=` class (the key's four age
+/// buckets, [`AGAIN_ADDR`], [`AGAIN_FRESH`]) the textures made and their
+/// first upload's bytes; for [`AGAIN_SAME`] and [`AGAIN_DIFF`], subresources
+/// and their bytes.
+static UP_AGAIN: [[AtomicU64; 2]; 8] = [const { [const { AtomicU64::new(0) }; 2] }; 8];
+const AGAIN_ADDR: usize = 4;
+const AGAIN_FRESH: usize = 5;
+const AGAIN_SAME: usize = 6;
+const AGAIN_DIFF: usize = 7;
+/// `MACBOX_DIAG_UPLOAD_PROBES` only: bytes of first uploads whose content
+/// was seen before and all of them, the same of re-uploads, and bytes of
+/// subresources found all zero or unmapped.
+static UP_SEEN: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SEEN_ZERO: usize = 4;
+
+/// mac, `MACBOX_DIAG_UPLOAD_PROBES` only: the textures [`forget_at`] dropped
+/// lately (nothing is kept with the probes off).
+static FORGOTTEN: Mutex<Option<crate::diag_ds::Forgotten<(MemoryKey, u64)>>> = Mutex::new(None);
+const FORGOTTEN_CAP: usize = 200_000;
+/// mac, the same switch: the contents uploaded lately ([`probe_seen`]).
+static SEEN: Mutex<Option<crate::diag_ds::SeenSet>> = Mutex::new(None);
+const SEEN_CAP: usize = 900_000;
+
+fn churn_sums() -> [u64; crate::diag_time::UPLOAD_CHURN] {
+    let mut out = [0; crate::diag_time::UPLOAD_CHURN];
+    let all = UP_FORGOT.iter().chain(UP_AGAIN.iter().flatten()).chain(&UP_SEEN);
+    for (o, c) in out.iter_mut().zip(all) {
+        *o = c.load(Ordering::Relaxed);
+    }
+    out
+}
+
+/// mac, `MACBOX_DIAG_UPLOAD_PROBES` only: [`forget_at`] dropped the textures
+/// `gone` at `memory`: they go to [`FORGOTTEN`] with the hashes they had
+/// uploaded (none for one whose state is in use: its lock is not waited
+/// for). On the releasing thread, under its own timer slot.
+#[cold]
+fn probe_forgotten(memory: usize, gone: &[((MemoryKey, u64), Arc<MetalTexture>)]) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeAgain);
+    let frame = crate::frame::current();
+    type Note = ((MemoryKey, u64), Box<[u64]>);
+    let notes: Vec<Note> = gone
+        .iter()
+        .map(|(k, t)| (*k, t.state.try_lock().map(|st| st.hashes.as_slice().into()).unwrap_or_default()))
+        .collect();
+    let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let forgotten = forgotten.get_or_insert_with(|| crate::diag_ds::Forgotten::new(FORGOTTEN_CAP));
+    for (key, hashes) in notes {
+        forgotten.forgot(key, memory, frame, hashes);
+    }
+}
+
+/// mac, `MACBOX_DIAG_UPLOAD_PROBES` only: the uploadable texture `t` was
+/// just made for `key` (not yet shared): its `again=` class from
+/// [`FORGOTTEN`], kept in its state for its first upload
+/// ([`MetalTexture::detile_dirty_inner`]). Under its own timer slot.
+#[cold]
+fn probe_made(key: &(MemoryKey, u64), t: &mut MetalTexture) {
+    use crate::diag_ds::Again;
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeAgain);
+    let frame = crate::frame::current();
+    let again = match FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        Some(forgotten) => forgotten.made(key, t.memory, frame),
+        None => Again::Fresh,
+    };
+    let st = t.state.get_mut().unwrap_or_else(|e| e.into_inner());
+    let class = match again {
+        Again::Key { age, hashes } => {
+            st.again_hashes = hashes;
+            crate::diag_ds::again_bucket(age)
+        }
+        Again::Addr => AGAIN_ADDR,
+        Again::Fresh => AGAIN_FRESH,
+    };
+    st.again = class as u8 + 1;
+    UP_AGAIN[class][0].fetch_add(1, Ordering::Relaxed);
+}
+
+/// mac, `MACBOX_DIAG_UPLOAD_PROBES` only: a texture's upload (its first:
+/// `!tried`) has the contents `keys` ([`crate::diag_ds::seen_key`], bytes):
+/// asks and fills [`SEEN`] (its mutex once per texture with uploads) and
+/// counts the bytes seen before. On a pool thread, under its own timer slot.
+#[cold]
+fn probe_seen(tried: bool, keys: &[(u64, u64)]) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeSeen);
+    let (mut seen, mut total) = (0u64, 0u64);
+    {
+        let mut set = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let set = set.get_or_insert_with(|| crate::diag_ds::SeenSet::new(SEEN_CAP));
+        for &(key, bytes) in keys {
+            total += bytes;
+            if set.seen(key) {
+                seen += bytes;
+            }
+        }
+    }
+    let at = if tried { 2 } else { 0 };
+    UP_SEEN[at].fetch_add(seen, Ordering::Relaxed);
+    UP_SEEN[at + 1].fetch_add(total, Ordering::Relaxed);
 }
 
 /// mac: a pass looks at `new` textures never uploaded (one counter add,
@@ -751,8 +876,15 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
     let untrk_n = win(&UP_UNTRACKED_N, 9) as f64 / f;
     let cmds = win(&UP_CMDS_N, 10) as f64 / f;
     let kib = win(&UP_BYTES_N, 11) as f64 / 1024.0 / f;
+    // mac: the churn fields, totals of the window (not per frame).
+    static CHURN: [AtomicU64; crate::diag_time::UPLOAD_CHURN] = [const { AtomicU64::new(0) }; crate::diag_time::UPLOAD_CHURN];
+    let now = churn_sums();
+    let churn = crate::diag_time::churn_text(
+        &std::array::from_fn(|i| now[i].wrapping_sub(CHURN[i].swap(now[i], Ordering::Relaxed))),
+        crate::diag_ds::probes_on(),
+    );
     format!(
-        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB)"
+        "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB) {churn}"
     )
 }
 
@@ -1407,7 +1539,13 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
         more = t.usage;
     }
-    let t = Arc::new(make(memory, desc, more)?);
+    let mut made = make(memory, desc, more)?;
+    // mac: `again=`'s class of a new uploadable texture (not one remade for
+    // more usage), with `MACBOX_DIAG_UPLOAD_PROBES` (one relaxed load without).
+    if more == 0 && !made.target && crate::diag_ds::probes_on() {
+        probe_made(&key, &mut made);
+    }
+    let t = Arc::new(made);
     let inserted_new = map.insert(key, t.clone());
     if let Some(old) = inserted_new {
         old.evicted.store(true, Ordering::Release);
@@ -2343,6 +2481,19 @@ impl MetalTexture {
             let v = self.min_viewed_mip.load(Ordering::Acquire);
             if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
         };
+        // mac: `MACBOX_DIAG_UPLOAD_PROBES` (one relaxed load per texture; all
+        // of `seen=` and `again=`'s bytes below is behind it).
+        let probes = crate::diag_ds::probes_on();
+        // The bytes a subresource of `mip` uploads (its detiled size).
+        let sub_bytes_of = |mip: u32| {
+            let info = &layout.mips[mip as usize];
+            u64::from(info.width) * u64::from(layout.desc.element_bytes) * u64::from(info.height) * u64::from(layout.subresource_depth(mip))
+        };
+        // `seen=`'s `zero`: every viewed subresource was found all zero or unmapped.
+        let all_zero = || {
+            let bytes: u64 = (min_mip..mips).map(sub_bytes_of).sum();
+            UP_SEEN[SEEN_ZERO].fetch_add(bytes * u64::from(slices), Ordering::Relaxed);
+        };
         let mut pre_dirty_pis: Vec<usize> = Vec::new();
         let mut need_unhashed = false;
         if is_tracked {
@@ -2357,6 +2508,9 @@ impl MetalTexture {
                 }
             }
             if !tried && copy.is_empty() {
+                if probes {
+                    all_zero();
+                }
                 st.hashes.fill(1);
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);
@@ -2437,6 +2591,16 @@ impl MetalTexture {
         let mut first_upload_subs: Vec<usize> = Vec::new();
         // mac: the bytes uploaded per re-upload cause ([`re_cause`]).
         let mut cause_bytes = [0u64; 4];
+        // mac, with the probes only: the uploads' content keys and bytes for
+        // `seen=` (asked once, after the loop); of a first upload of a key
+        // forgotten before, the subresources and bytes whose hash is the
+        // forgotten texture's / another (`again=`'s `same` / `diff`).
+        let mut seen_keys: Vec<(u64, u64)> = Vec::new();
+        let mut again_cmp = [[0u64; 2]; 2];
+        let seen_key = |hash: u64, bytes: u64, size: [u32; 3]| {
+            let d = &layout.desc;
+            crate::diag_ds::seen_key(hash, bytes, size, d.element_bytes, d.swizzle.0, self.console_format)
+        };
         if is_tracked {
             // On re-uploads, hash each touched 64 KiB page slice directly (for
             // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
@@ -2528,6 +2692,9 @@ impl MetalTexture {
                     || span_unwrapped(memory + a, memory + b);
                 if !tried || st.hashes[sub] == 0 {
                     if unmapped_all {
+                        if probes {
+                            UP_SEEN[SEEN_ZERO].fetch_add(sub_bytes_of(mip), Ordering::Relaxed);
+                        }
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
@@ -2571,6 +2738,9 @@ impl MetalTexture {
             }
         } else {
             if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
+                if probes {
+                    all_zero();
+                }
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
@@ -2671,6 +2841,16 @@ impl MetalTexture {
                             failed_subs.push(sub);
                             continue;
                         }
+                        // mac, with the probes only: a row band has no hash
+                        // of its own: its detiled bytes are hashed here, on
+                        // the pool thread, inside the probe's timer slot.
+                        if probes {
+                            let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeSeen);
+                            match hash_bytes(band_lin) {
+                                1 => drop(UP_SEEN[SEEN_ZERO].fetch_add(band_bytes as u64, Ordering::Relaxed)),
+                                h => seen_keys.push((seen_key(h, band_bytes as u64, [mip_w, h_px, 1]), band_bytes as u64)),
+                            }
+                        }
                         cmds.push(UploadCmd {
                             buf: handle,
                             offset,
@@ -2707,6 +2887,9 @@ impl MetalTexture {
                     }
                     if !tried && h == 1 {
                         // Fresh Metal private textures already contain zeros.
+                        if probes {
+                            UP_SEEN[SEEN_ZERO].fetch_add(sub_bytes as u64, Ordering::Relaxed);
+                        }
                         st.hashes[sub] = 1;
                         continue;
                     }
@@ -2742,6 +2925,33 @@ impl MetalTexture {
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
                     failed_subs.push(sub);
                     continue;
+                }
+                // mac, with the probes only: the subresource's content for
+                // `seen=`, by the hash the pass has (a re-upload confirmed by
+                // its pages has none: hashed here, inside the probe's timer
+                // slot), and `again=`'s `same` / `diff` against the hash the
+                // forgotten texture of this key had uploaded here (0 and 2
+                // there: no whole upload to compare with).
+                if probes {
+                    let content = if hash == 2 {
+                        let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeSeen);
+                        hash_bytes(&tiled[a..b])
+                    } else {
+                        hash
+                    };
+                    if content == 1 {
+                        UP_SEEN[SEEN_ZERO].fetch_add(sub_bytes as u64, Ordering::Relaxed);
+                    } else {
+                        seen_keys.push((seen_key(content, sub_bytes as u64, [mip_w, mip_h, depth]), sub_bytes as u64));
+                    }
+                    if !tried
+                        && let Some(&old) = st.again_hashes.get(sub)
+                        && (old == 1 || old >= 4)
+                    {
+                        let cmp = &mut again_cmp[usize::from(old != content)];
+                        cmp[0] += 1;
+                        cmp[1] += sub_bytes as u64;
+                    }
                 }
                 cmds.push(UploadCmd {
                     buf: handle,
@@ -2797,6 +3007,23 @@ impl MetalTexture {
             }
             if uploaded_any {
                 note_uploaded(tried, &cmds[cmds_before..], &cause_bytes);
+            }
+            // mac, with the probes only: `seen=` (the set's mutex once per
+            // texture with uploads) and, at a first upload, `again=`'s bytes
+            // of the texture's class and its `same` / `diff`.
+            if probes {
+                if !seen_keys.is_empty() {
+                    probe_seen(tried, &seen_keys);
+                }
+                if !tried && uploaded_any && st.again != 0 {
+                    let bytes: u64 = cmds[cmds_before..].iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+                    UP_AGAIN[usize::from(st.again) - 1][1].fetch_add(bytes, Ordering::Relaxed);
+                    for (cmp, to) in again_cmp.iter().zip([AGAIN_SAME, AGAIN_DIFF]) {
+                        UP_AGAIN[to][0].fetch_add(cmp[0], Ordering::Relaxed);
+                        UP_AGAIN[to][1].fetch_add(cmp[1], Ordering::Relaxed);
+                    }
+                    st.again_hashes = Box::default();
+                }
             }
         }
         self.tried.store(true, Ordering::Relaxed);
