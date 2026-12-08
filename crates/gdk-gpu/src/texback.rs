@@ -838,7 +838,7 @@ pub(crate) fn record_metal(
             (h, c)
         } else {
             drop(free);
-            let b = m.new_buffer_unzeroed(alloc_bytes)?;
+            let b = m.new_buffer_unzeroed_for(alloc_bytes, crate::diag_acct::Purpose::Texback)?;
             (b.handle, b.cpu)
         }
     };

@@ -231,6 +231,19 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         gdk_gpu::title_memory_committed(at as usize, size);
     }
+    // mac (`gdk_gpu::diag_acct`): calls and bytes asked since start, by kind.
+    if !at.is_null() {
+        use gdk_gpu::diag_acct::G;
+        let (bytes, n) = if direct_metal {
+            (G::VDirect, G::VDirectN)
+        } else if !placeholder && kind & MEM_COMMIT != 0 {
+            (G::VCommit, G::VCommitN)
+        } else {
+            (G::VReserve, G::VReserveN)
+        };
+        gdk_gpu::diag_acct::add(bytes, size as i64);
+        gdk_gpu::diag_acct::add(n, 1);
+    }
     // mac: a new reservation of the title's own (not a placeholder,
     // nor the committed region a physical-page reservation becomes).
     if !at.is_null() && !placeholder && !direct_metal && kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
@@ -414,6 +427,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         return block.cast();
     }
     own::HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::TitleHeap, layout.size() as i64);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -445,6 +459,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         own::HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
+        gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::TitleHeap, -(size as i64));
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -534,9 +549,24 @@ impl Section {
     }
 }
 
+/// mac (`gdk_gpu::diag_acct`): a live section's bytes, by backing
+/// (paired with `Drop for Section`).
+fn section_made(size: usize, metal: bool) {
+    use gdk_gpu::diag_acct::G;
+    let (bytes, n) = if metal { (G::SecMetal, G::SecMetalN) } else { (G::SecFile, G::SecFileN) };
+    gdk_gpu::diag_acct::add(bytes, size as i64);
+    gdk_gpu::diag_acct::add(n, 1);
+}
+
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        {
+            use gdk_gpu::diag_acct::G;
+            let (bytes, n) = if self.metal.is_some() { (G::SecMetal, G::SecMetalN) } else { (G::SecFile, G::SecFileN) };
+            gdk_gpu::diag_acct::add(bytes, -(self.size as i64));
+            gdk_gpu::diag_acct::add(n, -1);
+        }
         // mac: stage 2's counts.
         if gdk_gpu::physical_counts() {
             gdk_gpu::physical_section(self.size, -1);
@@ -962,6 +992,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         let Some(sections) = allocate_sections(n, |pages| {
             let size = pages * PAGE;
             let metal_heap = gdk_gpu::MetalPhysicalHeap::new(size)?;
+            section_made(size, true);
             Some(Arc::new(Section {
                 handle: OnceLock::new(),
                 size,
@@ -1003,6 +1034,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             }
         }
         own::PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+        gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::TitlePhys, size as i64);
         return 1;
     }
     // A pagefile-backed section of `size` bytes, its pages committed when
@@ -1035,6 +1067,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
+    section_made(size, false);
     let section = Arc::new(Section {
         handle: OnceLock::from(handle as usize),
         size,
@@ -1066,6 +1099,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { pages.add(index).write(number) };
     }
     own::PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::TitlePhys, size as i64);
     1
 }
 
@@ -1114,6 +1148,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         freed += usize::from(physical.free(unsafe { *pages.add(i) }));
     }
     own::PHYSICAL_BYTES.fetch_sub(freed * PAGE, Ordering::Relaxed);
+    gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::TitlePhys, -((freed * PAGE) as i64));
     1
 }
 
@@ -2556,6 +2591,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// the allocation before the OS frees or recycles the address range.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::XmemVfree);
+    gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::VFreeN, 1);
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
         if in_direct_reservation(address as usize, size.max(1)) {
@@ -2943,6 +2979,34 @@ mod tests {
         // A page freed twice is counted once.
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(own::PHYSICAL_BYTES.load(Ordering::Relaxed), phys0);
+    }
+
+    /// mac: the memory account's mirrors follow heap blocks and pages,
+    /// and a section stays counted while any page of it lives (`held`).
+    #[test]
+    fn the_memory_account_sees_freed_pages_held_by_their_section() {
+        use gdk_gpu::diag_acct::{G, get};
+        let heap0 = get(G::TitleHeap);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(get(G::TitleHeap) >= heap0 + 1000);
+        XMemFreeDefault(block, 0);
+        assert_eq!(get(G::TitleHeap), heap0);
+        let (phys0, sec0, n0) = (
+            get(G::TitlePhys),
+            get(G::SecFile) + get(G::SecMetal),
+            get(G::SecFileN) + get(G::SecMetalN),
+        );
+        let sections = || (get(G::SecFile) + get(G::SecMetal), get(G::SecFileN) + get(G::SecMetalN));
+        let (mut n, mut pages) = (3usize, [0usize; 3]);
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(get(G::TitlePhys), phys0 + 3 * PAGE as i64);
+        assert_eq!(sections(), (sec0 + 3 * PAGE as i64, n0 + 1));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        // Two pages freed, their section held by the third: held = 2 pages.
+        assert_eq!(get(G::TitlePhys), phys0 + PAGE as i64);
+        assert_eq!(sections(), (sec0 + 3 * PAGE as i64, n0 + 1));
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert_eq!((get(G::TitlePhys), sections()), (phys0, (sec0, n0)));
     }
 
     #[test]

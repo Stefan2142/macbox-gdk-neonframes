@@ -1258,6 +1258,12 @@ fn meter(at: usize, n: u64) {
     VIEWS_METER[at].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// mac (`crate::diag_acct`): the view table's entries (shared lock).
+#[cfg(windows)]
+pub(crate) fn views_len() -> usize {
+    views_read().list.len()
+}
+
 /// [`VIEWS`] shared; a wait for it is counted.
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     use std::sync::TryLockError;

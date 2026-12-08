@@ -84,6 +84,18 @@ pub(crate) struct Shader {
     counted: OnceLock<Option<builder::ThreadForm>>,
 }
 
+/// mac (`crate::diag_acct`): what a shader held leaves the account.
+#[cfg(windows)]
+impl Drop for Shader {
+    fn drop(&mut self) {
+        let container = self.container.get_mut().map_or_else(|e| e.into_inner().len(), |c| c.len());
+        let dxil = self.translated.get().and_then(Option::as_ref).map_or(0, |t| t.host.dxil.len());
+        crate::diag_acct::add(crate::diag_acct::G::ShaderN, -1);
+        crate::diag_acct::add(crate::diag_acct::G::ShaderSrc, -(container as i64));
+        crate::diag_acct::add(crate::diag_acct::G::ShaderDxil, -(dxil as i64));
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -140,6 +152,27 @@ fn spill_path(dir: &std::path::Path, full: &[u8; 32]) -> std::path::PathBuf {
     dir.join(&hex[..2]).join(format!("{hex}.bin"))
 }
 
+/// mac (`crate::diag_acct`): a container's bytes leave memory
+/// (`ShaderSrc` follows every change of a live container).
+#[cfg(windows)]
+fn clear_container(container: &mut Vec<u8>) {
+    crate::diag_acct::add(crate::diag_acct::G::ShaderSrc, -(container.len() as i64));
+    *container = Vec::new();
+}
+
+/// mac: a container's bytes read back from disk.
+#[cfg(windows)]
+fn refill_container(container: &mut Vec<u8>, bytes: Vec<u8>) {
+    crate::diag_acct::add(crate::diag_acct::G::ShaderSrc, bytes.len() as i64 - container.len() as i64);
+    *container = bytes;
+}
+
+/// mac: a translation's DXIL bytes, now held by a live shader.
+#[cfg(windows)]
+fn note_translation(t: &Translated) {
+    crate::diag_acct::add(crate::diag_acct::G::ShaderDxil, t.host.dxil.len() as i64);
+}
+
 /// Moves `shader`'s container to disk if spilling is on: written under a
 /// temporary name and renamed, so a file found there is whole; one already
 /// there from an earlier run is kept.
@@ -166,9 +199,9 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        *container = Vec::new();
+        clear_container(&mut container);
     } else {
-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        clear_container(&mut shader.container.lock().unwrap_or_else(|e| e.into_inner()));
     }
     let _ = shader.spilled.set(*full);
 }
@@ -180,6 +213,12 @@ impl Shader {
     }
 
     fn with_hash(stage: &'static str, bytes: &[u8], digest: blake3::Hash) -> Shader {
+        // mac (`crate::diag_acct`): paired with `Drop for Shader`.
+        #[cfg(windows)]
+        {
+            crate::diag_acct::add(crate::diag_acct::G::ShaderN, 1);
+            crate::diag_acct::add(crate::diag_acct::G::ShaderSrc, bytes.len() as i64);
+        }
         Shader {
             stage,
             hash: digest.to_hex()[..16].to_owned(),
@@ -202,15 +241,16 @@ impl Shader {
     /// A variant with its own translation options and translation result.
     #[cfg(windows)]
     fn own(stage: &'static str, bytes: &[u8], options: gdk_shader::emit::Options) -> Arc<Shader> {
-        Arc::new(Shader {
-            options: Some(options),
-            ..Shader::new(stage, bytes)
-        })
+        // A field set on a new one (a type with `Drop` takes no `..` update).
+        let mut shader = Shader::new(stage, bytes);
+        shader.options = Some(options);
+        Arc::new(shader)
     }
 
     #[cfg(all(test, windows))]
     pub(crate) fn for_test(stage: &'static str, translated: Translated) -> Arc<Shader> {
         let shader = Shader::new(stage, b"");
+        note_translation(&translated);
         let _ = shader.translated.set(Some(translated));
         Arc::new(shader)
     }
@@ -243,7 +283,7 @@ impl Shader {
                 }
             });
             if self.translated.get().is_some() || self.spilled.get().is_some() {
-                *container = Vec::new();
+                clear_container(&mut container);
             }
             form
         }).as_ref()
@@ -253,7 +293,7 @@ impl Shader {
         if container.is_empty()
             && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
         {
-            *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+            refill_container(container, crate::read_file(&spill_path(dir, full)).unwrap_or_default());
         }
     }
 
@@ -284,12 +324,15 @@ impl Shader {
                         && self.spilled.get().is_none()
                         && (done.0.is_ok() || builder::group_size(&container).is_some());
                     if !keep && !need_counted_source {
-                        *container = Vec::new();
+                        clear_container(&mut container);
                     }
                     done
                 };
                 let ms = started.elapsed().as_millis() as u64;
                 let (user_ms, kernel_ms) = thread_cpu_since(cpu);
+                if let Ok(t) = &done {
+                    note_translation(t);
+                }
                 match &done {
                     Ok(t) => {
                         tracing::info!(
@@ -546,6 +589,8 @@ type LinkedKey = ([u8; 32], Option<[u8; 32]>);
 #[cfg(windows)]
 impl Shader {
     fn with_translation(&self, translated: Translated) -> Arc<Shader> {
+        crate::diag_acct::add(crate::diag_acct::G::ShaderN, 1);
+        note_translation(&translated);
         let cell = OnceLock::new();
         let _ = cell.set(Some(translated));
         Arc::new(Shader {
@@ -594,7 +639,7 @@ pub(crate) fn translate_linked(
                 if c.is_empty()
                     && let (Some(full), Some(dir)) = (s.spilled.get(), SPILL_DIR.get())
                 {
-                    *c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
+                    refill_container(&mut c, crate::read_file(&spill_path(dir, full)).unwrap_or_default());
                 }
                 c.clone()
             };
@@ -653,6 +698,7 @@ pub(crate) fn translate_linked(
     let out = result
         .as_ref()
         .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    crate::diag_acct::add(crate::diag_acct::G::Linked, 1);
     LINKED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

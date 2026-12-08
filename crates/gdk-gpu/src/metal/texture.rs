@@ -2201,6 +2201,16 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
 /// Textures replaced by one with more usage (heap slots may still name them).
 static REMADE: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 
+/// mac (`crate::diag_acct`): textures in the map (each shard's read
+/// lock in turn) and replaced textures kept in [`REMADE`].
+pub(crate) fn acct_counts() -> (usize, usize) {
+    let textures = TEXTURES
+        .iter()
+        .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.len()))
+        .sum();
+    (textures, REMADE.lock().unwrap_or_else(|e| e.into_inner()).len())
+}
+
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
 /// render target for render targets and depth, shader write for unordered
 /// access.
@@ -2432,7 +2442,7 @@ impl StagingChunk {
             return Some(Self { raw: Some(raw) });
         }
         let m = super::metal()?;
-        if let Some(b) = m.new_buffer_unzeroed(size) {
+        if let Some(b) = m.new_buffer_unzeroed_for(size, crate::diag_acct::Purpose::Staging) {
             return Some(Self {
                 raw: Some(RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false }),
             });

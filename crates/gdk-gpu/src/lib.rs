@@ -71,6 +71,9 @@ pub mod diag_step;
 pub mod diag_maps;
 // mac: whether the title asks XMemGetWorkingSetStatistics and what it is told.
 pub mod diag_xmem;
+// mac: the memory account (`MACBOX_DIAG_ACCT=1`, default off); its
+// counters are always kept (gdk-hle feeds some).
+pub mod diag_acct;
 // mac: the per-texture upload record (`MACBOX_DIAG_UPLOAD_LOG`, with
 // `MACBOX_DIAG_UPLOAD_PROBES`).
 mod diag_uploads;

@@ -135,6 +135,8 @@ fn make() -> Result<Metal, String> {
     crate::texback::announce();
     // the heartbeat probe, only with MACBOX_DIAG_HEARTBEAT=1.
     crate::diag_heartbeat::start();
+    // the memory account, only with MACBOX_DIAG_ACCT=1.
+    crate::diag_acct::start();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -213,22 +215,39 @@ impl Metal {
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
-    /// resident until released (directly or via its owning heap).
+    /// resident until released (directly or via its owning heap). Tests;
+    /// the layer names a purpose ([`Metal::new_buffer_for`]).
+    #[cfg(test)]
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
-        self.new_buffer_with_flags(len, 0)
+        self.new_buffer_with_flags(len, 0, crate::diag_acct::Purpose::Other)
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` bytes without
     /// zero-filling reused heap memory (for callers that overwrite all bytes).
+    #[cfg(test)]
     pub(crate) fn new_buffer_unzeroed(&self, len: usize) -> Option<SharedBuffer> {
-        self.new_buffer_with_flags(len, 1)
+        self.new_buffer_with_flags(len, 1, crate::diag_acct::Purpose::Other)
     }
 
-    fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
+    /// [`Metal::new_buffer`] counted under `purpose` (`crate::diag_acct`).
+    pub(crate) fn new_buffer_for(&self, len: usize, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 0, purpose)
+    }
+
+    /// [`Metal::new_buffer_unzeroed`] counted under `purpose` (`crate::diag_acct`).
+    pub(crate) fn new_buffer_unzeroed_for(&self, len: usize, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 1, purpose)
+    }
+
+    fn new_buffer_with_flags(&self, len: usize, flags: u64, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
         let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeNewBuffer);
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+        if a.ok != 0 && a.cpu != 0 {
+            // mac: by purpose (relaxed adds; the handle map only with MACBOX_DIAG_ACCT=1).
+            crate::diag_acct::buffer_made(purpose, len as u64, a.handle);
+        }
         (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
@@ -239,6 +258,8 @@ impl Metal {
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
         let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeRelease);
+        // mac: one relaxed load without MACBOX_DIAG_ACCT=1.
+        crate::diag_acct::released(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
@@ -482,6 +503,8 @@ struct Presenting {
     mem: MemDiag,
     /// mac: the heartbeat probe's reader (`crate::diag_heartbeat`).
     hb: crate::diag_heartbeat::Consumer,
+    /// mac: the memory account's first line (`crate::diag_acct`).
+    acct: crate::diag_acct::Window,
 }
 
 /// mac: what [`crate::diag_mem`]'s fields are taken against.
@@ -876,6 +899,10 @@ impl Metal {
                 hb = hb.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
+            // mac: the memory account (nothing without MACBOX_DIAG_ACCT=1).
+            if let Some(acct) = crate::diag_acct::line(&mut p.acct) {
+                tracing::info!(frame, "memory account: {acct}");
+            }
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {
                 tracing::info!(
                     frame,

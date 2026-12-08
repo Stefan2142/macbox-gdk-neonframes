@@ -861,7 +861,7 @@ impl MetalPhysicalHeap {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        let buf = crate::metal::metal()?.new_buffer_for(len, crate::diag_acct::Purpose::Physical)?;
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,

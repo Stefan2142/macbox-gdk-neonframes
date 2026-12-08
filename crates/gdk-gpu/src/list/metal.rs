@@ -1480,7 +1480,7 @@ impl Recording {
                 if out_bytes == 0 {
                     continue;
                 }
-                let Some(buf) = m.new_buffer_unzeroed(out_bytes.next_multiple_of(65536)) else {
+                let Some(buf) = m.new_buffer_unzeroed_for(out_bytes.next_multiple_of(65536), crate::diag_acct::Purpose::Rect) else {
                     self.stage_args = stages;
                     return None;
                 };
@@ -2971,7 +2971,7 @@ impl Recording {
                     let row = u64::from(bw) * fe;
                     let image = row * u64::from(bh);
                     let bytes = (image * u64::from(src_size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(bytes.next_multiple_of(1 << 16), crate::diag_acct::Purpose::Bounce)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3002,7 +3002,7 @@ impl Recording {
                     let row = u64::from(size[0]) * 4;
                     let image = row * u64::from(size[1]);
                     let bytes = (image * u64::from(size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(bytes.next_multiple_of(1 << 16), crate::diag_acct::Purpose::Bounce)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3090,7 +3090,7 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(alloc, crate::diag_acct::Purpose::Upload)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3135,7 +3135,7 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(alloc, crate::diag_acct::Purpose::Readback)) else {
                         return false;
                     };
                     self.end_pass();

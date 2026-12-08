@@ -2707,6 +2707,11 @@ type ShadowMap = HashMap<u64, HashMap<ShadowKey, ShadowTyped>>;
 static SHADOW_TYPED: RwLock<Option<ShadowMap>> = RwLock::new(None);
 static SHADOW_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// mac (`crate::diag_acct`): shadow typed buffers alive.
+pub(crate) fn shadow_typed_count() -> usize {
+    SHADOW_TYPED_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Copies (or widens 12->16 B/element when `widen_w` is `Some`) `src_bytes`
 /// from title memory `address` into shared Metal buffer memory `dst_cpu`.
 fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Option<u32>, tmp: &mut Vec<u8>) -> bool {
@@ -2762,7 +2767,7 @@ fn shadow_typed_view(
     let m = crate::metal::metal().ok_or(4usize)?;
     // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
     let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
-    let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+    let buf = m.new_buffer_for(alloc_len, crate::diag_acct::Purpose::Shadow).ok_or(4usize)?;
     let mut tmp = Vec::new();
     let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {

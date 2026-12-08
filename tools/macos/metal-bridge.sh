@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 29
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -637,6 +637,17 @@ static _Atomic u64 res_rh_cnt, res_rh_bytes;
 static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
+// Memory account (gdk-gpu diag_acct.rs): the objects this library handed out and
+// released, by kind (relaxed adds; only acct_read reads them): render and
+// compute pipelines, depth-stencil and sampler states, standalone and heap
+// textures, views (texture views and textures over buffers), standalone and
+// heap buffers, wraps of title memory, anything else.
+enum { AK_RPIPE, AK_CPIPE, AK_DEPTH, AK_SAMPLER, AK_TEX, AK_HTEX, AK_VIEW, AK_BUF, AK_HBUF, AK_WRAP, AK_OTHER, AK_N };
+static _Atomic u64 acct_made[AK_N], acct_gone[AK_N];
+// The shader path: MTLLibrary objects made (from the converter and from the
+// disk IR cache) and their metallib bytes, converter runs and their DXIL
+// bytes in, archive registrations queued, MetalFX scalers/interpolators made.
+static _Atomic u64 acct_lib_n, acct_lib_bytes, acct_conv_n, acct_conv_bytes, acct_arch_adds, acct_mfx_made;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
 // `read_archives` is loaded once at init and never mutated, so all pipeline worker
 // threads look up cached binaries lock-free in parallel. Cache misses compile and
@@ -897,6 +908,7 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
         atomic_fetch_sub(&archive_pending, 1);
         return;
     }
+    atomic_fetch_add_explicit(&acct_arch_adds, 1, memory_order_relaxed);
     dispatch_async(archive_save_queue, ^{
         @autoreleasepool {
             ensure_write_archive_on_queue(kind);
@@ -1249,6 +1261,12 @@ static void stats_maybe_report_locked(void)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// Memory account: hand_out counting the object's kind (AK_*).
+static u64 hand_out_k(id object, int kind)
+{
+    atomic_fetch_add_explicit(&acct_made[kind], 1, memory_order_relaxed);
+    return hand_out(object);
+}
 
 static u64 host_mem_bytes, host_wire_limit_bytes;
 static _Atomic u64 wrap_refused_total;
@@ -2241,6 +2259,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     d.outputWidth = out_w;
     d.outputHeight = out_h;
     id<MTLFXFrameInterpolator> fg = [d newFrameInterpolatorWithDevice:device];
+    if (fg) atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
     struct mfx_fg_entry *slot = &mfx_fg_cache[victim];
     slot->used = 1;
     slot->failed = (fg == nil) ? 1 : 0;
@@ -2866,7 +2885,7 @@ static NTSTATUS wrap(void *p)
         make_resident_in(b, 1);
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
-        a->handle = hand_out(b);
+        a->handle = hand_out_k(b, AK_WRAP);
         a->gpu = b.gpuAddress;
         a->ok = 1;
     }
@@ -2885,16 +2904,33 @@ static NTSTATUS release_handle(void *p)
         // Heap-backed resources stay resident via their owning MTLHeap, and
         // texture/buffer views stay resident via their parent; none of them
         // are added to or removed from the residency set individually.
-        int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
-        int is_view = [object conformsToProtocol:@protocol(MTLTexture)]
+        // Memory account: each protocol is asked once (was: MTLTexture twice) and
+        // the answers also give the object's kind for acct_gone; objects that
+        // are not resources (pipelines, states) are asked further only here.
+        int is_res = [object conformsToProtocol:@protocol(MTLResource)];
+        int is_tex = is_res && [object conformsToProtocol:@protocol(MTLTexture)];
+        int from_heap = is_res && [(id<MTLResource>)object heap] != nil;
+        int is_view = is_tex
             && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
+        int is_buf = is_res && !is_tex && !from_heap && [object conformsToProtocol:@protocol(MTLBuffer)];
+        int kind = AK_OTHER;
+        if (is_view) kind = AK_VIEW;
+        else if (from_heap) kind = is_tex ? AK_HTEX : AK_HBUF;
+        else if (is_tex) kind = AK_TEX;
+        else if (is_buf) kind = [(id<MTLBuffer>)object label] == WRAP_LABEL ? AK_WRAP : AK_BUF;
+        else if (is_res) kind = AK_OTHER;
+        else if ([object conformsToProtocol:@protocol(MTLRenderPipelineState)]) kind = AK_RPIPE;
+        else if ([object conformsToProtocol:@protocol(MTLComputePipelineState)]) kind = AK_CPIPE;
+        else if ([object conformsToProtocol:@protocol(MTLDepthStencilState)]) kind = AK_DEPTH;
+        else if ([object conformsToProtocol:@protocol(MTLSamplerState)]) kind = AK_SAMPLER;
+        atomic_fetch_add_explicit(&acct_gone[kind], 1, memory_order_relaxed);
         if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
-            if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+            if (is_tex) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
-            } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
-                if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
+            } else if (is_buf) {
+                if (kind == AK_WRAP) {
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
                 } else {
@@ -3155,6 +3191,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                 id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
                 if (lib && e_str) {
                     library = lib;
+                    atomic_fetch_add_explicit(&acct_lib_n, 1, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&acct_lib_bytes, h[3], memory_order_relaxed);
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
@@ -3169,6 +3207,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        atomic_fetch_add_explicit(&acct_conv_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acct_conv_bytes, len, memory_order_relaxed);
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler);
         if (dual) {
@@ -3242,6 +3282,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
+        atomic_fetch_add_explicit(&acct_lib_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acct_lib_bytes, bytes.length, memory_order_relaxed);
         os_unfair_lock_lock(&ir_cache_lock);
         if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
         ir_cache[key] = @[library, entry, reflected ?: @""];
@@ -3452,7 +3494,7 @@ static NTSTATUS make_pipeline(void *p)
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
             return 0;
         }
-        a->handle = hand_out(pipeline);
+        a->handle = hand_out_k(pipeline, AK_CPIPE);
         if (stats_enabled() >= 2) {
             gprof_note_cpipe(a->handle, (const uint8_t *)(uintptr_t)a->dxil, a->len,
                              a->threads_x, a->threads_y, a->threads_z);
@@ -3684,7 +3726,7 @@ static NTSTATUS make_graphics(void *p)
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
                 return 0;
             }
-            a->handle = hand_out(pipeline);
+            a->handle = hand_out_k(pipeline, AK_RPIPE);
             a->ok = 1;
         }
     return 0;
@@ -3717,7 +3759,7 @@ static NTSTATUS make_depth(void *p)
         }
         id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:d];
         if (!state) return 0;
-        a->handle = hand_out(state);
+        a->handle = hand_out_k(state, AK_DEPTH);
         a->ok = 1;
     }
     return 0;
@@ -5740,6 +5782,7 @@ static NTSTATUS submit(void *p)
                         }
                         mfx_temporal = [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
+                            atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
                             mfx_temporal_k = want;
                             just_created = 1;
                             fprintf(stderr, "macbox_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
@@ -5945,7 +5988,10 @@ static NTSTATUS submit(void *p)
                         sd.outputHeight = want.out_h;
                         sd.colorProcessingMode = want.mode;
                         mfx_spatial = [sd newSpatialScalerWithDevice:device];
-                        if (mfx_spatial) mfx_spatial_k = want;
+                        if (mfx_spatial) {
+                            atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
+                            mfx_spatial_k = want;
+                        }
                     }
                     if (mfx_spatial && (color_view.usage & mfx_spatial.colorTextureUsage) == mfx_spatial.colorTextureUsage) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -6743,7 +6789,7 @@ static NTSTATUS make_texture(void *p)
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
         a->resource_id = t.gpuResourceID._impl;
-        a->handle = hand_out(t);
+        a->handle = hand_out_k(t, pooled ? AK_HTEX : AK_TEX);
         a->ok = 1;
     }
     return 0;
@@ -6778,7 +6824,7 @@ static NTSTATUS make_sampler(void *p)
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;
         a->resource_id = s.gpuResourceID._impl;
-        a->handle = hand_out(s);
+        a->handle = hand_out_k(s, AK_SAMPLER);
         a->ok = 1;
     }
     return 0;
@@ -6823,7 +6869,7 @@ static NTSTATUS make_view(void *p)
                                                     swizzle:s];
         if (!v) return 0;
         a->resource_id = v.gpuResourceID._impl;
-        a->handle = hand_out(v);
+        a->handle = hand_out_k(v, AK_VIEW);
         a->ok = 1;
     }
     return 0;
@@ -6865,7 +6911,7 @@ static NTSTATUS make_buffer_view(void *p)
         }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
-        a->handle = hand_out(t);
+        a->handle = hand_out_k(t, AK_VIEW);
         a->ok = 1;
     }
     return 0;
@@ -7005,7 +7051,7 @@ static NTSTATUS make_buffer(void *p)
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
-        a->handle = hand_out(b);
+        a->handle = hand_out_k(b, pooled ? AK_HBUF : AK_BUF);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
         a->ok = 1;
@@ -7600,6 +7646,382 @@ static NTSTATUS heartbeat_cost(void *p)
     return 0;
 }
 
+// acct: begin (plain C: tools/macos/tests/acct.sh compiles this block alone)
+// MACBOX_DIAG_ACCT=1, default off: the bridge half of the
+// memory account (gdk-gpu diag_acct.rs calls these; before that nothing here
+// runs or allocates). Every read is of this process only, in process, with
+// no lock the layer, Wine or Metal takes:
+//   acct_led_read   the task's ledger balances (bytes), by NAME from xnu's
+//                   per-task ledger template through ledger(2) (libsystem
+//                   export `ledger`, SYS_ledger 373, not in the SDK headers:
+//                   LEDGER_INFO 0 gives the entry count, LEDGER_TEMPLATE_INFO
+//                   2 the names, LEDGER_ENTRY_INFO 1 the balances); the only
+//                   source of iokit_mapped, alternate_accounting, page_table
+//                   and wired_mem for one task. A name this kernel lacks
+//                   reads -1. phys_footprint is the sum (acct.sh checks it):
+//                     internal + internal_compressed + iokit_mapped
+//                     - alternate_accounting - alternate_accounting_compressed
+//                     + purgeable_nonvolatile(+_compress) + page_table
+//                     + network_nonvolatile, media_footprint,
+//                       graphics_footprint, neural_footprint (+ compressed)
+//   acct_vm_read    task_info(TASK_VM_INFO) (mach/task_info.h struct
+//                   task_vm_info, rev 7 on the macOS 27 SDK): the public
+//                   copy of most of the same, plus resident and device
+//   acct_ru_read    proc_pid_rusage(getpid(), RUSAGE_INFO_V6): wired,
+//                   resident, footprint, lifetime max footprint,
+//                   pageins, disk bytes read/written
+//   acct_mz_read    malloc_get_all_zones + malloc_zone_statistics: every
+//                   malloc zone of the macOS side (Metal, the frameworks,
+//                   Wine's unix side, this library): name, in use,
+//                   allocated, blocks
+//   acct_walk       mach_vm_region_recurse over the whole map (the cost
+//                   grows with the region count: own switch and timer on
+//                   the PE side): per VM tag (mach/vm_statistics.h
+//                   VM_MEMORY_*), virtual, resident, dirty and swapped
+//                   (compressed) bytes and regions
+#include <dlfcn.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_page_size.h>
+#include <malloc/malloc.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    AL_FOOT, AL_INT, AL_INTC, AL_EXT, AL_REUS, AL_IOKIT, AL_ALT, AL_ALTC, AL_PT, AL_WIRED,
+    AL_PHYS, AL_PNV, AL_PNVC, AL_PV, AL_PVC, AL_NETNV, AL_NETNVC, AL_MEDF, AL_MEDFC, AL_GFXF,
+    AL_GFXFC, AL_GFXNF, AL_GFXNFC, AL_NEUF, AL_NEUFC, AL_CONCL, AL_TAGST, AL_TAGSTC, AL_TKM, AL_SWAPIN,
+    AL_N
+};
+// In AL_* order; the PE side (diag_acct.rs ACCT_LED_NAMES) has the same list.
+static const char *const acct_led_names[AL_N] = {
+    "phys_footprint", "internal", "internal_compressed", "external", "reusable",
+    "iokit_mapped", "alternate_accounting", "alternate_accounting_compressed", "page_table", "wired_mem",
+    "phys_mem", "purgeable_nonvolatile", "purgeable_nonvolatile_compress", "purgeable_volatile",
+    "purgeable_volatile_compress", "network_nonvolatile", "network_nonvolatile_compressed",
+    "media_footprint", "media_footprint_compressed", "graphics_footprint",
+    "graphics_footprint_compressed", "graphics_nofootprint", "graphics_nofootprint_compressed",
+    "neural_footprint", "neural_footprint_compressed", "conclave_mem", "tag_storage",
+    "tag_storage_compressed", "tkm_private", "swapins",
+};
+struct acct_ledger_template { char name[32], group[32], units[32]; };
+struct acct_ledger_entry { int64_t balance, credit, debit, limit, refill_period, last_refill; };
+struct acct_ledger_info { char name[32]; int64_t id, entries; };
+typedef int (*acct_ledger_fn)(int, void *, void *, void *);
+// Names resolved once (acct_led_init); `entries` is the scratch the
+// balances are read into (the kernel's entry count, at most 256).
+struct acct_led {
+    int ready;              // 1 ready, -1 failed (never retried)
+    acct_ledger_fn call;
+    int64_t n;
+    int idx[AL_N];          // template index per AL_*, -1: not on this kernel
+    struct acct_ledger_entry *entries;
+};
+static int acct_led_init(struct acct_led *l)
+{
+    if (l->ready) return l->ready > 0;
+    l->ready = -1;
+    l->call = (acct_ledger_fn)dlsym(RTLD_DEFAULT, "ledger");
+    if (!l->call) return 0;
+    struct acct_ledger_info li;
+    memset(&li, 0, sizeof(li));
+    if (l->call(0, (void *)(intptr_t)getpid(), &li, NULL) != 0 || li.entries <= 0 || li.entries > 256) return 0;
+    struct acct_ledger_template *t = calloc((size_t)li.entries, sizeof(*t));
+    l->entries = calloc((size_t)li.entries, sizeof(*l->entries));
+    if (!t || !l->entries) { free(t); return 0; }
+    int64_t n = li.entries;
+    if (l->call(2, t, &n, NULL) != 0 || n <= 0 || n > li.entries) { free(t); return 0; }
+    l->n = n;
+    for (int k = 0; k < AL_N; k++) {
+        l->idx[k] = -1;
+        for (int64_t i = 0; i < n; i++)
+            if (strncmp(t[i].name, acct_led_names[k], sizeof(t[i].name)) == 0) { l->idx[k] = (int)i; break; }
+    }
+    free(t);
+    l->ready = 1;
+    return 1;
+}
+// Balances in AL_* order (bytes; -1 for a name this kernel lacks).
+static int acct_led_read(struct acct_led *l, int64_t out[AL_N])
+{
+    for (int k = 0; k < AL_N; k++) out[k] = -1;
+    if (!acct_led_init(l)) return 0;
+    int64_t n = l->n;
+    if (l->call(1, (void *)(intptr_t)getpid(), l->entries, &n) != 0 || n <= 0) return 0;
+    for (int k = 0; k < AL_N; k++)
+        if (l->idx[k] >= 0 && l->idx[k] < n) out[k] = l->entries[l->idx[k]].balance;
+    return 1;
+}
+
+// task_info(TASK_VM_INFO) words, in this order (bytes; AV_REV is the count
+// the kernel filled, in natural_t).
+enum {
+    AV_FOOT, AV_RES, AV_RES_PEAK, AV_DEVICE, AV_INT, AV_EXT, AV_REUS, AV_PV_PMAP, AV_PV_RES,
+    AV_COMP, AV_COMP_LIFE, AV_FOOT_PEAK, AV_PNV, AV_PNVC, AV_PV, AV_PVC, AV_GFXF, AV_GFXFC,
+    AV_GFXNF, AV_MEDF, AV_NEUF, AV_NETNV, AV_VIRT, AV_REGIONS, AV_REV, AV_N
+};
+static int acct_vm_read(uint64_t out[AV_N])
+{
+    task_vm_info_data_t v;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    memset(&v, 0, sizeof(v));
+    memset(out, 0, sizeof(uint64_t) * AV_N);
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return 0;
+    out[AV_FOOT] = v.phys_footprint;
+    out[AV_RES] = v.resident_size;
+    out[AV_RES_PEAK] = v.resident_size_peak;
+    out[AV_DEVICE] = v.device;
+    out[AV_INT] = v.internal;
+    out[AV_EXT] = v.external;
+    out[AV_REUS] = v.reusable;
+    out[AV_PV_PMAP] = v.purgeable_volatile_pmap;
+    out[AV_PV_RES] = v.purgeable_volatile_resident;
+    out[AV_COMP] = v.compressed;
+    out[AV_COMP_LIFE] = v.compressed_lifetime;
+    // rev 3 fields read 0 on an older kernel (n says how far it filled).
+    out[AV_FOOT_PEAK] = (uint64_t)v.ledger_phys_footprint_peak;
+    out[AV_PNV] = (uint64_t)v.ledger_purgeable_nonvolatile;
+    out[AV_PNVC] = (uint64_t)v.ledger_purgeable_novolatile_compressed;
+    out[AV_PV] = (uint64_t)v.ledger_purgeable_volatile;
+    out[AV_PVC] = (uint64_t)v.ledger_purgeable_volatile_compressed;
+    out[AV_GFXF] = (uint64_t)v.ledger_tag_graphics_footprint;
+    out[AV_GFXFC] = (uint64_t)v.ledger_tag_graphics_footprint_compressed;
+    out[AV_GFXNF] = (uint64_t)v.ledger_tag_graphics_nofootprint;
+    out[AV_MEDF] = (uint64_t)v.ledger_tag_media_footprint;
+    out[AV_NEUF] = (uint64_t)v.ledger_tag_neural_footprint;
+    out[AV_NETNV] = (uint64_t)v.ledger_tag_network_nonvolatile;
+    out[AV_VIRT] = v.virtual_size;
+    out[AV_REGIONS] = (uint64_t)(uint32_t)v.region_count;
+    out[AV_REV] = n;
+    return 1;
+}
+
+// proc_pid_rusage(pid, RUSAGE_INFO_V6) words, in this order (bytes; pageins
+// a count). `pid` 0: this process.
+enum { AR_WIRED, AR_RES, AR_FOOT, AR_FOOT_LIFE_MAX, AR_PAGEINS, AR_READ, AR_WRITTEN, AR_N };
+static int acct_ru_read(int pid, uint64_t out[AR_N])
+{
+    struct rusage_info_v6 r;
+    memset(out, 0, sizeof(uint64_t) * AR_N);
+    if (proc_pid_rusage(pid ? pid : getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r) != 0) return 0;
+    out[AR_WIRED] = r.ri_wired_size;
+    out[AR_RES] = r.ri_resident_size;
+    out[AR_FOOT] = r.ri_phys_footprint;
+    out[AR_FOOT_LIFE_MAX] = r.ri_lifetime_max_phys_footprint;
+    out[AR_PAGEINS] = r.ri_pageins;
+    out[AR_READ] = r.ri_diskio_bytesread;
+    out[AR_WRITTEN] = r.ri_diskio_byteswritten;
+    return 1;
+}
+
+// Every malloc zone of the process: name (truncated to 23 bytes), bytes in
+// use, bytes allocated (held from the system), blocks in use. Returns the
+// zone count (at most `cap` filled).
+#define ACCT_MZ_NAME 24
+struct acct_mz { char name[ACCT_MZ_NAME]; uint64_t in_use, allocated, blocks; };
+static unsigned acct_mz_read(struct acct_mz *out, unsigned cap)
+{
+    vm_address_t *zones = NULL;
+    unsigned count = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &count) != KERN_SUCCESS) return 0;
+    for (unsigned i = 0; i < count && i < cap; i++) {
+        malloc_zone_t *z = (malloc_zone_t *)zones[i];
+        malloc_statistics_t s;
+        memset(&s, 0, sizeof(s));
+        malloc_zone_statistics(z, &s);
+        const char *name = malloc_get_zone_name(z);
+        memset(out[i].name, 0, ACCT_MZ_NAME);
+        strncpy(out[i].name, name ? name : "?", ACCT_MZ_NAME - 1);
+        out[i].in_use = s.size_in_use;
+        out[i].allocated = s.size_allocated;
+        out[i].blocks = s.blocks_in_use;
+    }
+    return count;
+}
+
+// The whole map by VM tag (VM_MEMORY_*; 0 = untagged anonymous memory, as
+// Wine's own allocations and mmap without a tag): virtual, resident, dirty
+// and swapped (compressed or swapped out) bytes, regions; submaps (the
+// shared cache) are entered; `regions` the total and `max_call_ns` the
+// longest single call (each call holds the map's lock while it counts the
+// region's pages: the cost grows with the pages mapped, not only regions).
+#define ACCT_TAGS 256
+struct acct_tag { uint64_t virt, resident, dirty, swapped, regions; };
+static uint64_t acct_walk(struct acct_tag tags[ACCT_TAGS], uint64_t *regions, uint64_t *max_call_ns)
+{
+    memset(tags, 0, sizeof(struct acct_tag) * ACCT_TAGS);
+    // Region page counts are in this task's pages (4 KiB for an x86_64
+    // process under Rosetta, 16 KiB native arm64), not the host's.
+    uint64_t page = vm_page_size;
+    mach_vm_address_t addr = 0;
+    natural_t depth = 0;
+    uint64_t n = 0;
+    *max_call_ns = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        kern_return_t kr =
+            mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &cnt);
+        uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+        if (took > *max_call_ns) *max_call_ns = took;
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        struct acct_tag *t = &tags[info.user_tag & (ACCT_TAGS - 1)];
+        t->virt += size;
+        t->resident += (uint64_t)info.pages_resident * page;
+        t->dirty += (uint64_t)info.pages_dirtied * page;
+        t->swapped += (uint64_t)info.pages_swapped_out * page;
+        t->regions++;
+        n++;
+        addr += size;
+    }
+    *regions = n;
+    return n;
+}
+// acct: end
+
+// 24-25: the memory account (block above; gdk-gpu diag_acct.rs, only
+// with MACBOX_DIAG_ACCT=1). acct_read: the ledgers, task_vm_info, rusage, the
+// malloc zones (the first ACCT_MZ_OUT; mz_n says how many there are), this
+// library's object and shader-path counters (AM_*), each part's read time.
+#define ACCT_MZ_OUT 16
+enum {
+    AM_DEV, AM_RES_MAIN, AM_RES_MAIN_N, AM_RES_CHURN, AM_RES_CHURN_N, AM_IR_CACHE, AM_LIB_N, AM_LIB_BYTES,
+    AM_CONV_N, AM_CONV_BYTES, AM_ARCH_PENDING, AM_ARCH_ADDS, AM_ARCH_HITS, AM_ARCH_MISSES, AM_ARCH_WRITTEN,
+    AM_MFX, AM_CB_FLIGHT, AM_WRAP_N, AM_WRAP_B, AM_TH_N, AM_TH_B, AM_RH_N, AM_RH_B, AM_BH_N, AM_BH_B,
+    AM_STEX_N, AM_STEX_B, AM_SBUF_N, AM_SBUF_B, AM_N
+};
+struct acct_read_args {
+    u64 ok;                 // bit 0 ledger, 1 task_vm_info, 2 rusage, 3 zones, 4 Metal
+    u64 ns[5];              // each part's time, same order
+    int64_t led[AL_N];
+    u64 vm[AV_N];
+    u64 ru[AR_N];
+    u64 mz_n;
+    u64 mz[ACCT_MZ_OUT][3]; // in use, allocated, blocks
+    char mz_name[ACCT_MZ_OUT][ACCT_MZ_NAME];
+    u64 mtl[AM_N];
+    u64 made[AK_N], gone[AK_N];
+};
+_Static_assert(sizeof(struct acct_read_args) == 1728, "acct_read_args: diag_acct.rs / bridge.rs AcctReadArgs");
+static struct acct_led acct_ledger;
+static NTSTATUS acct_read(void *p)
+{
+    struct acct_read_args *a = p;
+    a->ok = 0;
+    u64 t = now_ns();
+    if (acct_led_read(&acct_ledger, a->led)) a->ok |= 1;
+    u64 t1 = now_ns();
+    a->ns[0] = t1 - t;
+    if (acct_vm_read(a->vm)) a->ok |= 2;
+    u64 t2 = now_ns();
+    a->ns[1] = t2 - t1;
+    if (acct_ru_read(0, a->ru)) a->ok |= 4;
+    u64 t3 = now_ns();
+    a->ns[2] = t3 - t2;
+    struct acct_mz mz[ACCT_MZ_OUT];
+    unsigned n = acct_mz_read(mz, ACCT_MZ_OUT);
+    a->mz_n = n;
+    for (unsigned i = 0; i < n && i < ACCT_MZ_OUT; i++) {
+        a->mz[i][0] = mz[i].in_use;
+        a->mz[i][1] = mz[i].allocated;
+        a->mz[i][2] = mz[i].blocks;
+        memcpy(a->mz_name[i], mz[i].name, ACCT_MZ_NAME);
+    }
+    if (n) a->ok |= 8;
+    u64 t4 = now_ns();
+    a->ns[3] = t4 - t3;
+    if (device) {
+        @autoreleasepool {
+            a->mtl[AM_DEV] = (u64)device.currentAllocatedSize;
+            os_unfair_lock_lock(&residency_lock);
+            if (residency) {
+                a->mtl[AM_RES_MAIN] = (u64)residency.allocatedSize;
+                a->mtl[AM_RES_MAIN_N] = (u64)residency.allocationCount;
+            }
+            if (residency_churn) {
+                a->mtl[AM_RES_CHURN] = (u64)residency_churn.allocatedSize;
+                a->mtl[AM_RES_CHURN_N] = (u64)residency_churn.allocationCount;
+            }
+            os_unfair_lock_unlock(&residency_lock);
+            os_unfair_lock_lock(&ir_cache_lock);
+            a->mtl[AM_IR_CACHE] = ir_cache ? (u64)ir_cache.count : 0;
+            os_unfair_lock_unlock(&ir_cache_lock);
+        }
+        a->mtl[AM_LIB_N] = atomic_load_explicit(&acct_lib_n, memory_order_relaxed);
+        a->mtl[AM_LIB_BYTES] = atomic_load_explicit(&acct_lib_bytes, memory_order_relaxed);
+        a->mtl[AM_CONV_N] = atomic_load_explicit(&acct_conv_n, memory_order_relaxed);
+        a->mtl[AM_CONV_BYTES] = atomic_load_explicit(&acct_conv_bytes, memory_order_relaxed);
+        a->mtl[AM_ARCH_PENDING] = atomic_load_explicit(&archive_pending, memory_order_relaxed);
+        a->mtl[AM_ARCH_ADDS] = atomic_load_explicit(&acct_arch_adds, memory_order_relaxed);
+        a->mtl[AM_ARCH_HITS] = atomic_load_explicit(&archive_hits, memory_order_relaxed);
+        a->mtl[AM_ARCH_MISSES] = atomic_load_explicit(&archive_misses, memory_order_relaxed);
+        a->mtl[AM_ARCH_WRITTEN] = atomic_load_explicit(&archive_shards_written, memory_order_relaxed);
+        a->mtl[AM_MFX] = atomic_load_explicit(&acct_mfx_made, memory_order_relaxed);
+        u64 done = completion_word ? atomic_load(completion_word) : 0;
+        u64 last = __atomic_load_n(&last_serial, __ATOMIC_RELAXED);
+        a->mtl[AM_CB_FLIGHT] = last > done ? last - done : 0;
+        a->mtl[AM_WRAP_N] = atomic_load(&res_wrap_cnt);
+        a->mtl[AM_WRAP_B] = atomic_load(&res_wrap_bytes);
+        a->mtl[AM_TH_N] = atomic_load(&res_th_cnt);
+        a->mtl[AM_TH_B] = atomic_load(&res_th_bytes);
+        a->mtl[AM_RH_N] = atomic_load(&res_rh_cnt);
+        a->mtl[AM_RH_B] = atomic_load(&res_rh_bytes);
+        a->mtl[AM_BH_N] = atomic_load(&res_bh_cnt);
+        a->mtl[AM_BH_B] = atomic_load(&res_bh_bytes);
+        a->mtl[AM_STEX_N] = atomic_load(&res_stex_cnt);
+        a->mtl[AM_STEX_B] = atomic_load(&res_stex_bytes);
+        a->mtl[AM_SBUF_N] = atomic_load(&res_sbuf_cnt);
+        a->mtl[AM_SBUF_B] = atomic_load(&res_sbuf_bytes);
+        for (int k = 0; k < AK_N; k++) {
+            a->made[k] = atomic_load_explicit(&acct_made[k], memory_order_relaxed);
+            a->gone[k] = atomic_load_explicit(&acct_gone[k], memory_order_relaxed);
+        }
+        a->ok |= 16;
+    }
+    a->ns[4] = now_ns() - t4;
+    return 0;
+}
+// The whole map by VM tag (acct_walk); `max_call_ns` the longest single
+// mach_vm_region_recurse. Slow (tens of ms to seconds): the PE side runs it
+// on a thread of its own, only with MACBOX_DIAG_ACCT_WALK_S.
+struct acct_walk_args {
+    u64 ok, ns, regions, max_call_ns;
+    u64 tag[ACCT_TAGS][5]; // virtual, resident, dirty, swapped, regions
+};
+_Static_assert(sizeof(struct acct_walk_args) == 10272, "acct_walk_args: bridge.rs AcctWalkArgs");
+static NTSTATUS acct_walk_entry(void *p)
+{
+    struct acct_walk_args *a = p;
+    static struct acct_tag tags[ACCT_TAGS];
+    static os_unfair_lock walk_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&walk_lock);
+    u64 t = now_ns();
+    acct_walk(tags, &a->regions, &a->max_call_ns);
+    a->ns = now_ns() - t;
+    for (int i = 0; i < ACCT_TAGS; i++) {
+        a->tag[i][0] = tags[i].virt;
+        a->tag[i][1] = tags[i].resident;
+        a->tag[i][2] = tags[i].dirty;
+        a->tag[i][3] = tags[i].swapped;
+        a->tag[i][4] = tags[i].regions;
+    }
+    os_unfair_lock_unlock(&walk_lock);
+    a->ok = a->regions != 0;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7625,6 +8047,8 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     heartbeat_start,
     heartbeat_take,
     heartbeat_cost,
+    acct_read,
+    acct_walk_entry,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

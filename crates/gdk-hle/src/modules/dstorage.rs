@@ -1894,7 +1894,11 @@ impl Scratch {
             .filter(|&i| pool[i].len() >= len)
             .min_by_key(|&i| pool[i].len());
         let buffer = match fit {
-            Some(i) => pool.swap_remove(i),
+            Some(i) => {
+                let b = pool.swap_remove(i);
+                gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::DsPool, -(b.len() as i64));
+                b
+            }
             None => {
                 drop(pool);
                 vec![0; len]
@@ -1926,13 +1930,17 @@ impl Drop for Scratch {
             return;
         }
         let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        // mac (`gdk_gpu::diag_acct`): the pool's kept bytes.
+        gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::DsPool, buffer.len() as i64);
         pool.push(buffer);
         let mut kept: usize = pool.iter().map(Vec::len).sum();
         while kept > SCRATCH_KEPT {
             let Some(smallest) = (0..pool.len()).min_by_key(|&i| pool[i].len()) else {
                 break;
             };
-            kept -= pool.swap_remove(smallest).len();
+            let gone = pool.swap_remove(smallest).len();
+            gdk_gpu::diag_acct::add(gdk_gpu::diag_acct::G::DsPool, -(gone as i64));
+            kept -= gone;
         }
     }
 }

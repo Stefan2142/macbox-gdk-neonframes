@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 28;
+pub(crate) const ABI: u64 = 29;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +52,79 @@ pub(crate) enum Call {
     HeartbeatStart = 21,
     HeartbeatTake = 22,
     HeartbeatCost = 23,
+    /// the memory account (`crate::diag_acct`).
+    AcctRead = 24,
+    AcctWalk = 25,
+}
+
+/// `crate::diag_acct`: the bridge's `AL_*` ledger entries (by name
+/// from xnu's per-task ledger template), `AV_*` task_vm_info words, `AR_*`
+/// rusage words, malloc zones handed out, zone name bytes, `AM_*` Metal
+/// counters and `AK_*` object kinds; same order as in metal-bridge.sh.
+pub(crate) const ACCT_LED: usize = 30;
+pub(crate) const ACCT_VM: usize = 25;
+pub(crate) const ACCT_RU: usize = 7;
+pub(crate) const ACCT_MZ: usize = 16;
+pub(crate) const ACCT_MZ_NAME: usize = 24;
+pub(crate) const ACCT_MTL: usize = 29;
+pub(crate) const ACCT_KINDS: usize = 11;
+pub(crate) const ACCT_TAGS: usize = 256;
+
+/// The process's memory as the bridge reads it (`acct_read`): `ok` bits 0-4
+/// for ledger, task_vm_info, rusage, malloc zones, Metal; each part's ns;
+/// then the parts (indices: `crate::diag_acct`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcctReadArgs {
+    pub(crate) ok: u64,
+    pub(crate) ns: [u64; 5],
+    pub(crate) led: [i64; ACCT_LED],
+    pub(crate) vm: [u64; ACCT_VM],
+    pub(crate) ru: [u64; ACCT_RU],
+    pub(crate) mz_n: u64,
+    pub(crate) mz: [[u64; 3]; ACCT_MZ],
+    pub(crate) mz_name: [[u8; ACCT_MZ_NAME]; ACCT_MZ],
+    pub(crate) mtl: [u64; ACCT_MTL],
+    pub(crate) made: [u64; ACCT_KINDS],
+    pub(crate) gone: [u64; ACCT_KINDS],
+}
+const _: () = assert!(size_of::<AcctReadArgs>() == 1728);
+
+impl Default for AcctReadArgs {
+    fn default() -> Self {
+        AcctReadArgs {
+            ok: 0,
+            ns: [0; 5],
+            led: [0; ACCT_LED],
+            vm: [0; ACCT_VM],
+            ru: [0; ACCT_RU],
+            mz_n: 0,
+            mz: [[0; 3]; ACCT_MZ],
+            mz_name: [[0; ACCT_MZ_NAME]; ACCT_MZ],
+            mtl: [0; ACCT_MTL],
+            made: [0; ACCT_KINDS],
+            gone: [0; ACCT_KINDS],
+        }
+    }
+}
+
+/// The whole map by VM tag (`acct_walk`): per tag virtual, resident, dirty,
+/// swapped bytes and regions; the walk's ns, regions, longest single call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcctWalkArgs {
+    pub(crate) ok: u64,
+    pub(crate) ns: u64,
+    pub(crate) regions: u64,
+    pub(crate) max_call_ns: u64,
+    pub(crate) tag: [[u64; 5]; ACCT_TAGS],
+}
+const _: () = assert!(size_of::<AcctWalkArgs>() == 10272);
+
+impl Default for AcctWalkArgs {
+    fn default() -> Self {
+        AcctWalkArgs { ok: 0, ns: 0, regions: 0, max_call_ns: 0, tag: [[0; 5]; ACCT_TAGS] }
+    }
 }
 
 /// `crate::diag_heartbeat`: the bridge's legs, in its `HB_*` order

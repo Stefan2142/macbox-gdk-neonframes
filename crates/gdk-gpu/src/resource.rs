@@ -2739,6 +2739,12 @@ const PLACED_SHARDS: usize = 64;
 static PLACED_TEXTURES: [std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =
     [const { std::sync::RwLock::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
 
+/// mac (`crate::diag_acct`): placed-texture keys (each shard's read lock in turn).
+#[cfg(windows)]
+pub(crate) fn placed_count() -> usize {
+    PLACED_TEXTURES.iter().map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len()).sum()
+}
+
 #[cfg(windows)]
 #[inline]
 fn placed_shard(address: u64) -> &'static std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>> {
