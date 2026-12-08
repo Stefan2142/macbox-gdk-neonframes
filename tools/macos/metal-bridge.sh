@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 23
+#define ABI 24
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -254,7 +254,7 @@ static const char churn_key;
 // make_buffer finds room and the main set does not grow (30-90 ms commits)
 // inside a batch.
 static int res_defer, res_eager, res_prewarm, res_eager_main;
-struct res_op { void *obj; int churn, add; };
+struct res_op { void *obj; int churn, add; u64 bytes; };
 static struct res_op *res_ops;
 static size_t res_ops_n, res_ops_cap;
 static os_unfair_lock res_ops_lock = OS_UNFAIR_LOCK_INIT;
@@ -268,8 +268,59 @@ static size_t res_grave_n, res_grave_cap;
 static _Atomic size_t res_grave_count;
 static _Atomic u64 res_deferred_total;
 static _Atomic u64 res_eager_n, res_eager_ns, res_eager_max, res_eager_skipped, res_prewarmed;
-static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add)
+// Always on: per set (0 main, 1 churn) the changes applied since
+// its last commit (counts and `allocatedSize` bytes), and per commit a
+// record: path, set, adds, removes, their bytes, the commit's ns. All under
+// `residency_lock`; `present` hands them out (`res_hand_out_locked`).
+static u64 now_ns(void);
+struct res_pend { u64 adds, add_bytes, rems, rem_bytes; };
+static struct res_pend res_pend[2];
+enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_PATHS };
+#define RES_REC_OUT 16
+static u64 res_rec[RES_REC_OUT][6];
+static u64 res_rec_n;
+// Per path since start: commits, adds, removes, add bytes, remove bytes, ns, removal-only commits.
+static u64 res_tot[RP_PATHS][7];
+// Reserved for the lazy removals' counters (`present_args.lazy[2..]`; zero here).
+static u64 res_lazy_stat[4];
+static void res_count_locked(int churn, int add, u64 bytes)
 {
+    struct res_pend *p = &res_pend[churn ? 1 : 0];
+    if (add) {
+        p->adds++;
+        p->add_bytes += bytes;
+    } else {
+        p->rems++;
+        p->rem_bytes += bytes;
+    }
+}
+// Notes a commit of `set` on `path` that took `ns` (under the lock).
+static void res_note_commit_locked(int set, int path, u64 ns)
+{
+    struct res_pend *p = &res_pend[set];
+    u64 *t = res_tot[path];
+    t[0]++;
+    t[1] += p->adds;
+    t[2] += p->rems;
+    t[3] += p->add_bytes;
+    t[4] += p->rem_bytes;
+    t[5] += ns;
+    if (!p->adds) t[6]++;
+    if (res_rec_n < RES_REC_OUT) {
+        u64 *r = res_rec[res_rec_n];
+        r[0] = (u64)path | (u64)set << 8;
+        r[1] = p->adds;
+        r[2] = p->rems;
+        r[3] = p->add_bytes;
+        r[4] = p->rem_bytes;
+        r[5] = ns;
+    }
+    res_rec_n++;
+    *p = (struct res_pend){ 0 };
+}
+static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
+{
+    res_count_locked(churn, add, bytes);
     if (add) {
         if (churn) {
             [residency_churn addAllocation:allocation];
@@ -301,9 +352,9 @@ static void res_drain_locked(void)
     for (size_t i = 0; i < n; i++) {
         if (ops[i].add) {
             id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)ops[i].obj;
-            res_apply_locked(allocation, ops[i].churn, 1);
+            res_apply_locked(allocation, ops[i].churn, 1, ops[i].bytes);
         } else {
-            res_apply_locked((__bridge id<MTLAllocation>)ops[i].obj, ops[i].churn, 0);
+            res_apply_locked((__bridge id<MTLAllocation>)ops[i].obj, ops[i].churn, 0, ops[i].bytes);
             ops[keep++].obj = ops[i].obj;
         }
     }
@@ -345,7 +396,7 @@ static void res_grave_flush(void)
 }
 // Queues a change (the queue holds a reference until it is applied); 0 if
 // the queue could not grow (the caller then waits for the lock).
-static int res_enqueue(id<MTLAllocation> allocation, int churn, int add)
+static int res_enqueue(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
 {
     os_unfair_lock_lock(&res_ops_lock);
     if (res_ops_n == res_ops_cap) {
@@ -358,37 +409,40 @@ static int res_enqueue(id<MTLAllocation> allocation, int churn, int add)
         res_ops = grown;
         res_ops_cap = cap;
     }
-    res_ops[res_ops_n++] = (struct res_op){ (__bridge_retained void *)allocation, churn, add };
+    res_ops[res_ops_n++] = (struct res_op){ (__bridge_retained void *)allocation, churn, add, bytes };
     atomic_fetch_add_explicit(&res_ops_pending, 1, memory_order_release);
     os_unfair_lock_unlock(&res_ops_lock);
     atomic_fetch_add_explicit(&res_deferred_total, 1, memory_order_relaxed);
     return 1;
 }
 // DEFER's add or remove: at once if the lock is free, else queued.
-static void res_change_deferred(id<MTLAllocation> allocation, int churn, int add)
+static void res_change_deferred(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
 {
     if (os_unfair_lock_trylock(&residency_lock)) {
         res_drain_locked();
-        res_apply_locked(allocation, churn, add);
+        res_apply_locked(allocation, churn, add, bytes);
         os_unfair_lock_unlock(&residency_lock);
-    } else if (!res_enqueue(allocation, churn, add)) {
+    } else if (!res_enqueue(allocation, churn, add, bytes)) {
         os_unfair_lock_lock(&residency_lock);
         res_drain_locked();
-        res_apply_locked(allocation, churn, add);
+        res_apply_locked(allocation, churn, add, bytes);
         os_unfair_lock_unlock(&residency_lock);
     }
     // Callers may hold buf_heap_lock, tex_heap_lock or submit_lock: drained
     // removals are released later (res_grave_flush), not here.
 }
 static void res_eager_wake(int force);
-// Commits each set with additions, or with at least `removed_min` (> 0) removals.
-static int commit_residency_locked(u64 removed_min)
+// Commits each set with additions, or with at least `removed_min` (> 0)
+// removals; `path` (RP_*) names the caller for the records.
+static int commit_residency_locked(u64 removed_min, int path)
 {
     int n = 0;
     res_drain_locked();
     if (residency_added || (removed_min && residency_removed >= removed_min)) {
         u64 bt = bt_begin();
+        u64 t0 = now_ns();
         [residency commit];
+        res_note_commit_locked(0, path, now_ns() - t0);
         bt_end(BT_RES_COMMIT_MAIN, bt);
         residency_added = 0;
         residency_removed = 0;
@@ -396,7 +450,9 @@ static int commit_residency_locked(u64 removed_min)
     }
     if (churn_added || (removed_min && churn_removed >= removed_min)) {
         u64 bt = bt_begin();
+        u64 t0 = now_ns();
         [residency_churn commit];
+        res_note_commit_locked(1, path, now_ns() - t0);
         bt_end(BT_RES_COMMIT_WRAPS, bt);
         churn_added = 0;
         churn_removed = 0;
@@ -407,12 +463,14 @@ static int commit_residency_locked(u64 removed_min)
 static void leave_residency(id<MTLAllocation> allocation)
 {
     u64 bt = bt_begin();
+    u64 bytes = (u64)allocation.allocatedSize;
     if (res_defer) {
-        res_change_deferred(allocation, objc_getAssociatedObject(allocation, &churn_key) != nil, 0);
+        res_change_deferred(allocation, objc_getAssociatedObject(allocation, &churn_key) != nil, 0, bytes);
         bt_end(BT_RES_REMOVE, bt);
         return;
     }
     os_unfair_lock_lock(&residency_lock);
+    res_count_locked(objc_getAssociatedObject(allocation, &churn_key) != nil, 0, bytes);
     if (objc_getAssociatedObject(allocation, &churn_key)) {
         [residency_churn removeAllocation:allocation];
         churn_removed++;
@@ -1111,15 +1169,17 @@ static void say_memory(const char *when)
 static void make_resident_in(id<MTLAllocation> allocation, int churn)
 {
     u64 bt = bt_begin();
+    u64 bytes = (u64)allocation.allocatedSize;
     if (res_defer) {
         // Marked before the change can be queued: a later remove picks the set by it.
         if (churn) objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        res_change_deferred(allocation, churn, 1);
+        res_change_deferred(allocation, churn, 1, bytes);
         bt_end(BT_RES_ADD, bt);
         if (res_eager) res_eager_wake(0);
         return;
     }
     os_unfair_lock_lock(&residency_lock);
+    res_count_locked(churn, 1, bytes);
     if (churn) {
         [residency_churn addAllocation:allocation];
         objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1182,7 +1242,9 @@ static int commit_residency_eager_locked(int with_main)
     u64 t0 = now_ns();
     if (with_main && residency_added) {
         u64 bt = bt_begin();
+        u64 t1 = now_ns();
         [residency commit];
+        res_note_commit_locked(0, RP_HELPER, now_ns() - t1);
         bt_end(BT_RES_COMMIT_EAGER_MAIN, bt);
         residency_added = 0;
         residency_removed = 0;
@@ -1190,7 +1252,9 @@ static int commit_residency_eager_locked(int with_main)
     }
     if (churn_added) {
         u64 bt = bt_begin();
+        u64 t1 = now_ns();
         [residency_churn commit];
+        res_note_commit_locked(1, RP_HELPER, now_ns() - t1);
         bt_end(BT_RES_COMMIT_EAGER_WRAPS, bt);
         churn_added = 0;
         churn_removed = 0;
@@ -2096,7 +2160,27 @@ struct present_args {
     // command buffers, residency-lock waits, residency commits, MetalFX
     // frame-generation encode, commits.
     u64 ph[7];
+    // residency commits since the last hand-out (`res_rec`:
+    // how many, the first RES_REC_OUT of them), the per-path totals since
+    // start, and removals applied but not committed yet: count, bytes
+    // (then 4 words reserved, zero). res_ok: 1 once filled (the main path only).
+    u64 res_ok, res_n;
+    u64 res[RES_REC_OUT][6];
+    u64 res_tot[RP_PATHS][7];
+    u64 lazy[6];
 };
+// Hands the residency records to the present (under `residency_lock`).
+static void res_hand_out_locked(struct present_args *a)
+{
+    a->res_ok = 1;
+    a->res_n = res_rec_n;
+    memcpy(a->res, res_rec, sizeof(a->res));
+    memcpy(a->res_tot, res_tot, sizeof(a->res_tot));
+    res_rec_n = 0;
+    a->lazy[0] = residency_removed + churn_removed;
+    a->lazy[1] = res_pend[0].rem_bytes + res_pend[1].rem_bytes;
+    for (int i = 0; i < 4; i++) a->lazy[2 + i] = res_lazy_stat[i];
+}
 static u64 bt_slow_read;
 // Fills `a`'s call timers (one caller at a time: the presenting thread).
 static void bt_hand_out(struct present_args *a)
@@ -2242,7 +2326,7 @@ static NTSTATUS present(void *p)
                                 os_unfair_lock_lock(&residency_lock);
                                 a->ph[3] += bt_end(BT_RES_LOCK, bt_rl);
                                 u64 bt_rc = bt_begin();
-                                commit_residency_locked(0);
+                                commit_residency_locked(0, RP_PRESENT_FG);
                                 a->ph[4] += bt_since(bt_rc);
                                 os_unfair_lock_unlock(&residency_lock);
 
@@ -2429,7 +2513,7 @@ static NTSTATUS present(void *p)
             os_unfair_lock_lock(&residency_lock);
             a->ph[3] += bt_end(BT_RES_LOCK, bt_rl2);
             u64 bt_rc2 = bt_begin();
-            commit_residency_locked(0);
+            commit_residency_locked(0, RP_PRESENT_FG);
             a->ph[4] += bt_since(bt_rc2);
             os_unfair_lock_unlock(&residency_lock);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
@@ -2507,11 +2591,12 @@ static NTSTATUS present(void *p)
         {
             u64 r0 = stats_enabled() ? now_ns() : 0;
             u64 bt_rc3 = bt_begin();
-            if (commit_residency_locked((a->frame & 31) == 0 ? 1 : 64) && stats_enabled()) {
+            if (commit_residency_locked((a->frame & 31) == 0 ? 1 : 64, RP_PRESENT) && stats_enabled()) {
                 gstats.res_commits++;
                 gstats.res_commit_ns += now_ns() - r0;
             }
             a->ph[4] += bt_since(bt_rc3);
+            res_hand_out_locked(a);
         }
         os_unfair_lock_unlock(&residency_lock);
         stats_maybe_report_locked();
@@ -4299,7 +4384,7 @@ static NTSTATUS submit(void *p)
             sph[SP_RES_LOCK] += _rlns; \
             u64 _r0 = st_on ? now_ns() : 0; \
             u64 _rc = bt_begin(); \
-            if (commit_residency_locked(0)) { \
+            if (commit_residency_locked(0, RP_MFX)) { \
                 if (st_on) st_rcom_ns += now_ns() - _r0; \
                 st_rcom++; \
             } \
@@ -6158,7 +6243,7 @@ static NTSTATUS submit(void *p)
         sph[SP_RES_LOCK] += bt_end(BT_RES_LOCK, bt_rl);
         u64 r0 = st_on ? now_ns() : 0;
         u64 bt_rc = bt_begin();
-        if (commit_residency_locked(0)) {
+        if (commit_residency_locked(0, RP_BATCH)) {
             if (st_on) st_rcom_ns += now_ns() - r0;
             st_rcom++;
         }
@@ -6857,10 +6942,13 @@ static NTSTATUS thread_cpu(void *p)
    the diagnostic build (crates/gdk-gpu/src/diag_step.rs, `vm=`), read once
    per present: task_info(TASK_EVENTS_INFO) (faults, pageins, cow_faults,
    csw: 32-bit) and host_statistics64(HOST_VM_INFO64) (pageins,
-   decompressions, compressions, swapins). ok: bit 0 / bit 1 per read. */
+   decompressions, compressions, swapins). ok: bit 0 / bit 1 per read.
+   `host` from the same host_statistics64 read: the machine's
+   free, wired and compressor-occupied pages, and the host page size. */
 struct task_events_args {
     u64 v[8];
     u64 ok;
+    u64 host[4];
 };
 
 static NTSTATUS task_events(void *p)
@@ -6886,6 +6974,12 @@ static NTSTATUS task_events(void *p)
         a->v[5] = vm.decompressions;
         a->v[6] = vm.compressions;
         a->v[7] = vm.swapins;
+        a->host[0] = vm.free_count;
+        a->host[1] = vm.wire_count;
+        a->host[2] = vm.compressor_page_count;
+        static vm_size_t page;
+        if (!page && host_page_size(host, &page) != KERN_SUCCESS) page = 0;
+        a->host[3] = page;
         a->ok |= 2;
     }
     return 0;

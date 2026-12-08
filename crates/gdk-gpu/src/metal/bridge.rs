@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 24;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -82,16 +82,24 @@ pub(crate) fn thread_cpu_ns() -> Option<u64> {
 /// process's faults, pageins, cow_faults, csw (`task_info(TASK_EVENTS_INFO)`,
 /// 32-bit counters), the machine's pageins, decompressions, compressions,
 /// swapins (`host_statistics64(HOST_VM_INFO64)`); `ok` bit 0 / 1: each read.
+/// `host`, from the same machine read: free, wired and
+/// compressor-occupied pages, and the host page size.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct TaskEventsArgs {
     pub(crate) v: [u64; 8],
     pub(crate) ok: u64,
+    pub(crate) host: [u64; 4],
 }
 
 /// mac: [`TaskEventsArgs`]'s counters now (`crate::diag_step`'s `vm=`), if
 /// both reads worked; `None` before the Metal backend started.
 pub(crate) fn task_events() -> Option<[u64; 8]> {
+    task_events_host().map(|(v, _)| v)
+}
+
+/// mac: [`task_events`] with the machine's pages (`host`).
+pub(crate) fn task_events_host() -> Option<([u64; 8], [u64; 4])> {
     if !ABI_OK.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
@@ -99,7 +107,7 @@ pub(crate) fn task_events() -> Option<[u64; 8]> {
     let mut a = TaskEventsArgs::default();
     // SAFETY: the entry's struct; the library's ABI was checked at init.
     let status = unsafe { bridge.call(Call::TaskEvents, &mut a) };
-    (status == 0 && a.ok == 3).then_some(a.v)
+    (status == 0 && a.ok == 3).then_some((a.v, a.host))
 }
 
 /// Request to set the calling Darwin thread's QoS class and optional Mach
@@ -219,6 +227,19 @@ pub(crate) struct PresentArgs {
     pub(crate) slow: [[u64; 4]; SLOW_OUT],
     /// mac: this call's parts in ns ([`PRESENT_PHASES`]' slots).
     pub(crate) ph: [u64; 7],
+    /// mac: 1 once the residency words below were filled.
+    pub(crate) res_ok: u64,
+    /// Residency commits since the last present, and the first
+    /// [`crate::diag_mem::REC_OUT`] of them: path | set << 8, adds, removes,
+    /// add bytes, remove bytes, ns.
+    pub(crate) res_n: u64,
+    pub(crate) res: [[u64; 6]; crate::diag_mem::REC_OUT],
+    /// Per path since start: commits, adds, removes, their bytes, ns,
+    /// removal-only commits.
+    pub(crate) res_tot: [[u64; crate::diag_mem::TOT]; crate::diag_mem::PATHS],
+    /// Removals applied but not committed: count, bytes; then 4 words for
+    /// `MACBOX_RES_REMOVE_LAZY` (zero without it).
+    pub(crate) lazy: [u64; 6],
 }
 
 /// mac: the slots of [`PresentArgs::ph`], in order.

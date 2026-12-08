@@ -776,7 +776,7 @@ impl Drop for MetalBack {
                 free.push((self.alloc_bytes, self.buffer, self.data));
             } else {
                 drop(free);
-                crate::metal::memory::bury(self.buffer);
+                crate::metal::memory::bury_as(self.buffer, crate::metal::memory::Kind::Buffer);
             }
         }
     }

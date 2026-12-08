@@ -131,6 +131,14 @@ pub fn set_image(base: u64, size: u64) {
     IMAGE[1].store(size, Relaxed);
 }
 
+/// mac: `ret` as an offset into the title image (`None` outside it or
+/// before the image is known); always, whatever the timers.
+pub fn rva_of(ret: u64) -> Option<u64> {
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
+    let rva = ret.wrapping_sub(base);
+    (size != 0 && ret != 0 && rva < size).then_some(rva)
+}
+
 /// The site of a call whose return address is `ret` (an E8 call: the call
 /// instruction is 5 bytes before it); also notes an unknown one.
 #[inline]

@@ -924,7 +924,7 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
-        crate::metal::memory::bury(self.handle);
+        crate::metal::memory::bury_as(self.handle, crate::metal::memory::Kind::Buffer);
     }
 }
 

@@ -230,12 +230,12 @@ impl Drop for MetalTexture {
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
-                    super::memory::bury(v.handle);
+                    super::memory::bury_as(v.handle, super::memory::Kind::View);
                 }
             }
         }
         if self.handle != 0 {
-            super::memory::bury(self.handle);
+            super::memory::bury_as(self.handle, super::memory::Kind::Texture);
         }
     }
 }
@@ -247,6 +247,11 @@ impl Drop for MetalTexture {
 const TEXTURE_SHARDS: usize = 64;
 type TextureShardMap = HashMap<(MemoryKey, u64), Arc<MetalTexture>>;
 static TEXTURES: [RwLock<Option<TextureShardMap>>; TEXTURE_SHARDS] = [const { RwLock::new(None) }; TEXTURE_SHARDS];
+/// mac: keys `evict_unused` dropped, with the frame and whether the
+/// GPU had written the texture (timers on), for `evict=`'s `remade=`.
+type RecentEvicted = HashMap<(MemoryKey, u64), (u64, bool)>;
+static RECENT_EVICTED: Mutex<Option<RecentEvicted>> = Mutex::new(None);
+
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction.
 static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<(MemoryKey, u64)>>>> = Mutex::new(None);
 
@@ -382,6 +387,10 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         let mut to_evict: Vec<(usize, (MemoryKey, u64), usize)> = Vec::new();
+        // mac: GPU-written evictions and their keys (timers on).
+        let diag = dt::on();
+        let mut written = (0u64, 0u64);
+        let mut recent: Vec<((MemoryKey, u64), bool)> = Vec::new();
         for (_, k, mem, sz) in cands {
             if to_evict.len() >= max_evict
                 || rem_unused <= unused_floor
@@ -415,6 +424,13 @@ pub(crate) fn evict_unused(frame: u64) {
                     if ok && let Some(t) = m.remove(&k) {
                         t.evicted.store(true, Ordering::Release);
                         by_remove.push((mem, k));
+                        if diag {
+                            let gw = t.gpu_written.load(Ordering::Relaxed);
+                            let wr = t.written.load(Ordering::Relaxed) != u64::MAX;
+                            written.0 += u64::from(gw);
+                            written.1 += u64::from(wr);
+                            recent.push((k, gw || wr));
+                        }
                         evicted.push(t);
                     }
                 }
@@ -436,6 +452,21 @@ pub(crate) fn evict_unused(frame: u64) {
             }
         }
         super::memory::note_evicted(0, n_cands, evicted.len() as u64);
+        // mac: what the pass drops (one relaxed load per texture).
+        if diag {
+            super::memory::note_evict_written(written.0, written.1);
+            if !recent.is_empty() {
+                let mut map = RECENT_EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+                let map = map.get_or_insert_with(HashMap::new);
+                if map.len() > 1 << 16 {
+                    map.retain(|_, &mut (at, _)| frame.saturating_sub(at) <= crate::diag_time::REMADE_WITHIN);
+                }
+                map.extend(recent.into_iter().map(|(k, gw)| (k, (frame, gw))));
+            }
+            let bytes = evicted.iter().map(|t| t.est_bytes).sum();
+            let trk = evicted.iter().filter(|t| t.tracked_state.load(Ordering::Relaxed) == 1).count() as u64;
+            super::memory::note_evict_pass(bytes, over_hard, live_b, unused_b, trk);
+        }
         let _t = dt::scope(Slot::ReapEvictTexturesDrop);
         drop(evicted);
     }
@@ -1952,6 +1983,15 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             REMADE.lock().unwrap_or_else(|e| e.into_inner()).push(old);
         }
     } else if !t.target {
+        // mac: a key `evict_unused` dropped lately, made again (`remade=`).
+        if crate::diag_time::on() {
+            let mut recent = RECENT_EVICTED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, gw)) = recent.as_mut().and_then(|m| m.remove(&key))
+                && crate::frame::current().saturating_sub(at) <= crate::diag_time::REMADE_WITHIN
+            {
+                super::memory::note_remade(gw);
+            }
+        }
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::new).entry(memory).or_default().push(key);
     }

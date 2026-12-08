@@ -10,7 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{
@@ -231,6 +231,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         gdk_gpu::title_memory_committed(at as usize, size);
     }
+    // mac: a new reservation of the title's own (not a placeholder,
+    // nor the committed region a physical-page reservation becomes).
+    if !at.is_null() && !placeholder && !direct_metal && kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        own::reserved(at as usize, size);
+    }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
             && kind & MEM_RESERVE_PLACEHOLDER == 0
@@ -285,6 +290,7 @@ pub extern "system" fn XMemVirtualQuery(
     address: *const c_void,
     out: *mut BasicInformation,
 ) -> BOOL {
+    gdk_gpu::diag_xmem::call(gdk_gpu::diag_xmem::VQUERY);
     let size = size_of::<MEMORY_BASIC_INFORMATION>();
     // SAFETY: the title passes room for the whole structure; the host
     // fails on a null one.
@@ -407,6 +413,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    own::HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -432,11 +439,12 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                 gdk_gpu::unalias_region(address as usize);
             }
             gdk_gpu::metal_memory_unmapping(address as usize, 0);
-            VirtualFree(address, 0, MEM_RELEASE);
+            own::released(address as usize, || VirtualFree(address, 0, MEM_RELEASE) != 0);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        own::HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -446,6 +454,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
 
 /// A retail console has no tools memory.
 pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
+    gdk_gpu::diag_xmem::call(gdk_gpu::diag_xmem::TOOLS);
     0
 }
 
@@ -614,13 +623,16 @@ impl Physical {
     }
 
     /// Forgets page `number`; once numbers are given again, it is free.
-    fn free(&mut self, number: usize) {
+    /// Whether it was a page.
+    fn free(&mut self, number: usize) -> bool {
         if let Some(slice) = self.pages.remove(&number) {
             self.unmapped_until.remove(&slice.key(0));
             if let Some(free) = &mut self.free {
                 free_number(free, number);
             }
+            return true;
         }
+        false
     }
 }
 
@@ -990,6 +1002,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 page += 1;
             }
         }
+        own::PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
         return 1;
     }
     // A pagefile-backed section of `size` bytes, its pages committed when
@@ -1052,6 +1065,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
     }
+    own::PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     1
 }
 
@@ -1094,10 +1108,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let mut freed = 0;
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.free(unsafe { *pages.add(i) });
+        freed += usize::from(physical.free(unsafe { *pages.add(i) }));
     }
+    own::PHYSICAL_BYTES.fetch_sub(freed * PAGE, Ordering::Relaxed);
     1
 }
 
@@ -2267,10 +2283,28 @@ pub struct WorkingSet {
 
 /// The title's budget and our process's commit as what it uses. No tools
 /// memory: a retail console.
+///
+/// mac: the entry reads the title's return address (`[rsp]` into the
+/// third argument register, then on to [`working_set_from`]) for the first
+/// calls' log lines (`gdk_gpu::diag_xmem`). Nothing else changes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, _out: *mut WorkingSet) -> BOOL {
+    core::arch::naked_asm!("mov r8, qword ptr [rsp]", "jmp {}", sym working_set_from);
+}
+
+/// See the Windows x86-64 form; here without the return address.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut WorkingSet) -> BOOL {
+    working_set_from(which, out, 0)
+}
+
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
-pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL {
+/// [`XMemGetWorkingSetStatistics`] with the caller's return address `ret`.
+extern "system" fn working_set_from(which: u32, out: *mut WorkingSet, ret: usize) -> BOOL {
+    gdk_gpu::diag_xmem::call(gdk_gpu::diag_xmem::WS);
     if out.is_null() {
         return 0;
     }
@@ -2281,21 +2315,181 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = gdk_gpu::console::current().title_memory();
+    let process = counters.PagefileUsage;
+    // mac: the title's own memory, walked at most once a second.
+    let (own, walk_ns) = own::used();
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: process,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    gdk_gpu::diag_xmem::told(stats.title_used as u64, stats.title_limit as u64, process as u64, own.map(|o| o as u64), false, walk_ns);
+    own::log_call(which, &stats, process, own, ret);
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1
+}
+
+/// mac: the title's own memory, for `XMemGetWorkingSetStatistics`
+/// (as the sibling fork counts it): the committed private pages of the
+/// reservations it made through `XMemVirtualAlloc` (placeholders and the
+/// physical-page reservations left out), its `XMemAllocDefault` heap
+/// blocks, and its physical pages. Not in it: memory the title gets from
+/// the host directly (its imports of `VirtualAlloc` and the heap
+/// functions), and anything of ours (wraps, caches, Wine).
+mod own {
+    use super::*;
+
+    /// Reservations by base: size and a number of its own (a later one at
+    /// the same base is another).
+    static RESERVATIONS: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// Bytes of `XMemAllocDefault` blocks and of physical pages not freed yet.
+    pub(super) static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    fn reservations() -> MutexGuard<'static, BTreeMap<usize, (usize, u64)>> {
+        RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a reservation of the title's at `base`.
+    pub(super) fn reserved(base: usize, size: usize) {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        reservations().insert(base, (size, id));
+    }
+
+    /// Whether a reservation at `base` is recorded.
+    #[cfg(test)]
+    pub(super) fn recorded(base: usize) -> bool {
+        reservations().contains_key(&base)
+    }
+
+    /// Releases the reservation at `base` with `free` and, if that worked,
+    /// forgets the entry read before (one made there since stays).
+    pub(super) fn released(base: usize, free: impl FnOnce() -> bool) -> bool {
+        let before = reservations().get(&base).copied();
+        let freed = free();
+        if freed && let Some(entry) = before {
+            let mut map = reservations();
+            if map.get(&base) == Some(&entry) {
+                map.remove(&base);
+            }
+        }
+        freed
+    }
+
+    /// The committed private bytes of `walked` (base -> size): a
+    /// reservation found released (a free region in its span, or one of
+    /// another allocation) is dropped from `walked`; `None` when a query
+    /// failed partway. Also how many regions it asked about.
+    pub(super) fn committed_private_with(
+        walked: &mut BTreeMap<usize, usize>,
+        mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
+    ) -> (Option<usize>, u64) {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
+        let (mut total, mut complete, mut regions) = (0, true, 0u64);
+        walked.retain(|&base, &mut size| {
+            let end = base.saturating_add(size);
+            let (mut at, mut committed) = (base, 0);
+            while at < end {
+                regions += 1;
+                let Some(info) = query(at).filter(|info| info.RegionSize != 0) else {
+                    complete = false;
+                    break;
+                };
+                if info.State == MEM_FREE || info.AllocationBase as usize != base {
+                    return false;
+                }
+                let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+                if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                    committed += next - at;
+                }
+                at = next;
+            }
+            total += committed;
+            true
+        });
+        (complete.then_some(total), regions)
+    }
+
+    /// The title's own memory in use, walked again at most once a second
+    /// (the last complete figure meanwhile, `None` before one), and the
+    /// walk's ns (0 without a walk now).
+    pub(super) fn used() -> (Option<usize>, u64) {
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<(Instant, Option<usize>)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, own)) = *last
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return (own, 0);
+        }
+        let started = Instant::now();
+        let recorded: Vec<(usize, (usize, u64))> = reservations().iter().map(|(&b, &e)| (b, e)).collect();
+        let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(b, (size, _))| (b, size)).collect();
+        let (private, _regions) = committed_private_with(&mut walked, |at| {
+            use windows_sys::Win32::System::Memory::VirtualQuery;
+            let mut info = MEMORY_BASIC_INFORMATION::default();
+            // SAFETY: queries our own address space into `info`.
+            let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+            known.then_some(info)
+        });
+        if walked.len() < recorded.len() {
+            let mut live = reservations();
+            for (base, entry) in &recorded {
+                if !walked.contains_key(base) && live.get(base) == Some(entry) {
+                    live.remove(base);
+                }
+            }
+        }
+        let own = private
+            .map(|p| p + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed))
+            .or(last.and_then(|(_, own)| own));
+        *last = Some((Instant::now(), own));
+        (own, started.elapsed().as_nanos() as u64)
+    }
+
+    /// The first 8 calls in full: flags, every field returned, both
+    /// figures, the caller (image offset of its return address), thread.
+    pub(super) fn log_call(which: u32, s: &WorkingSet, process: usize, own: Option<usize>, ret: usize) {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+        if n >= 8 {
+            return;
+        }
+        // SAFETY: no arguments.
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let rva = gdk_gpu::diag_maps::rva_of(ret as u64);
+        tracing::info!(
+            call = n + 1,
+            which = format_args!("{which:#x}"),
+            caller = format_args!("{}", rva.map_or_else(|| format!("{ret:#x} (outside the image)"), |r| format!("image+{r:#x}"))),
+            thread,
+            title_limit = s.title_limit,
+            title_used = s.title_used,
+            tools_limit = s.tools_limit,
+            tools_used = s.tools_used,
+            stack_used = s.stack_used,
+            physical_pages = s.physical_pages,
+            gpu_optimal_limit = s.gpu_optimal_limit,
+            gpu_optimal_used = s.gpu_optimal_used,
+            tools_gpu_optimal_limit = s.tools_gpu_optimal_limit,
+            tools_gpu_optimal_used = s.tools_gpu_optimal_used,
+            kernel_pool_used = s.kernel_pool_used,
+            kernel_pool_limit = s.kernel_pool_limit,
+            process_mib = process >> 20,
+            own_mib = ?own.map(|o| o >> 20),
+            "XMemGetWorkingSetStatistics (the first 8 calls; then counts in the 5-second line's xmem=)"
+        );
+    }
 }
 
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
 /// transfers involve tools memory, which a retail console has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     const TITLE_TO_SYSTEM: u32 = 0;
+    gdk_gpu::diag_xmem::call(gdk_gpu::diag_xmem::TRANSFER);
     tracing::info!(kind, size, "XMemTransferMemory");
     if size == 0 {
         return 1;
@@ -2365,7 +2559,17 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         gdk_gpu::metal_memory_unmapping(address as usize, len);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let free = || unsafe { VirtualFree(address, size, kind) };
+    if kind & MEM_RELEASE == 0 {
+        return free();
+    }
+    // mac: a released reservation of the title's is no longer its own.
+    let mut freed = 0;
+    own::released(address as usize, || {
+        freed = free();
+        freed != 0
+    });
+    freed
 }
 
 /// [`title_virtual_free`] for the title's imports of `VirtualFree`.
@@ -2626,6 +2830,49 @@ mod tests {
         let mut after = WorkingSet::default();
         XMemGetWorkingSetStatistics(0x2000_0001, &mut after);
         assert_eq!(before.title_limit - after.title_limit, 128 * MIB);
+    }
+
+    #[test]
+    fn the_title_s_own_walk_counts_committed_private_pages_and_drops_released_reservations() {
+        use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
+        let region = |base: usize, alloc: usize, size: usize, state: u32| MEMORY_BASIC_INFORMATION {
+            BaseAddress: base as *mut c_void,
+            AllocationBase: alloc as *mut c_void,
+            RegionSize: size,
+            State: state,
+            Type: MEM_PRIVATE,
+            ..Default::default()
+        };
+        let mut walked = BTreeMap::from([(0x10000usize, 0x30000usize), (0x100000, 0x10000), (0x200000, 0x10000)]);
+        let (total, regions) = own::committed_private_with(&mut walked, |at| {
+            Some(match at {
+                0x10000 => region(0x10000, 0x10000, 0x10000, MEM_COMMIT),
+                0x20000 => region(0x20000, 0x10000, 0x10000, MEM_RESERVE),
+                0x30000 => region(0x30000, 0x10000, 0x10000, MEM_COMMIT),
+                0x100000 => region(0x100000, 0, 0x10000, MEM_FREE),
+                // Taken by another allocation since.
+                _ => region(0x200000, 0x1f0000, 0x10000, MEM_COMMIT),
+            })
+        });
+        assert_eq!(total, Some(0x20000));
+        assert_eq!(regions, 5);
+        assert_eq!(walked.keys().copied().collect::<Vec<_>>(), vec![0x10000]);
+        // A failed query gives no figure (a partial one would under-count).
+        let mut walked = BTreeMap::from([(0x10000usize, 0x30000usize)]);
+        assert_eq!(own::committed_private_with(&mut walked, |_| None).0, None);
+    }
+
+    #[test]
+    fn the_title_s_reservations_are_its_own_until_released() {
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), 4 * MIB, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+        assert!(!at.is_null());
+        assert!(own::recorded(at as usize));
+        let placeholder = XMemVirtualAlloc(std::ptr::null_mut(), 4 * MIB, PAGES_64K | MEM_RESERVE, 0, PAGE_READWRITE);
+        assert!(!placeholder.is_null());
+        assert!(!own::recorded(placeholder as usize), "a physical-page reservation is not counted as committed memory");
+        assert_eq!(title_virtual_free(at, 0, MEM_RELEASE), 1);
+        assert!(!own::recorded(at as usize));
+        title_virtual_free(placeholder, 0, MEM_RELEASE);
     }
 
     #[test]

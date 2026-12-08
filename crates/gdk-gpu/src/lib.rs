@@ -69,9 +69,15 @@ pub mod diag_ds;
 pub mod diag_step;
 // mac: map and unmap calls by title call site and kind, with the timers.
 pub mod diag_maps;
+// mac: whether the title asks XMemGetWorkingSetStatistics and what it is told.
+pub mod diag_xmem;
 // mac: the per-texture upload record (`MACBOX_DIAG_UPLOAD_LOG`, with
 // `MACBOX_DIAG_UPLOAD_PROBES`).
 mod diag_uploads;
+// mac: residency commits, the release queue, the translate slow path
+// and the machine's memory per frame and per 5 s (always on, cheap).
+#[cfg(any(windows, test))]
+mod diag_mem;
 // mac: `MACBOX_TEX_FOLLOW_MIN`, uploads and write watches that follow
 // a texture's latest view; its rules are plain functions, tested everywhere.
 mod follow_mip;

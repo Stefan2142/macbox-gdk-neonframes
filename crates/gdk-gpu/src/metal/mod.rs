@@ -460,7 +460,7 @@ struct Presenting {
     /// present, for the long-frame line's `up=` and `evict=` (`up`: `None`
     /// before the first, read as zeros).
     up: Option<[u64; crate::diag_time::UPLOAD_COUNTS]>,
-    evict: [u64; 4],
+    evict: [u64; crate::diag_time::EVICT_COUNTS],
     /// mac: the `MACBOX_TEX_FOLLOW_MIN` counters at the last present
     /// (`fol=`, `crate::follow_mip`).
     fol: Option<[u64; crate::follow_mip::COUNTS]>,
@@ -475,6 +475,25 @@ struct Presenting {
     /// mac: slow steps, BUILDING's histograms, map counts, VM
     /// counters (`crate::diag_step`, `crate::diag_maps`).
     steps_report: crate::diag_step::Report,
+    /// mac: the memory side's counters at the last present and at
+    /// the last 5-second line (`crate::diag_mem`).
+    mem: MemDiag,
+}
+
+/// mac: what [`crate::diag_mem`]'s fields are taken against.
+#[derive(Default)]
+struct MemDiag {
+    /// The VM counters and the machine's pages at the last present (read
+    /// every present with `MACBOX_METAL_STATS`) and at the last 5-second line.
+    vm_frame: Option<[u64; crate::diag_step::VM]>,
+    vm_window: Option<[u64; crate::diag_step::VM]>,
+    res: crate::diag_mem::ResWindow,
+    reap_frame: crate::diag_mem::Reap,
+    reap_window: crate::diag_mem::Reap,
+    ts_frame: [[u64; crate::diag_mem::TS_WORDS]; crate::diag_mem::TS_CALLERS],
+    ts_window: [[u64; crate::diag_mem::TS_WORDS]; crate::diag_mem::TS_CALLERS],
+    /// Whether the drawable's size changed during the run (warned once).
+    drawable_warned: bool,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -635,6 +654,40 @@ impl Metal {
                 put(ticks.saturating_sub(back), 0, Ev::BridgeSlow, kind as u16, len_ns, darwin);
             }
         }
+        // mac: the memory side's per-frame counters (every present,
+        // so a long frame's are its own): the VM counters and the machine's
+        // pages (one bridge call), the residency commits the present handed
+        // out, `reap` and the translate slow path (relaxed loads).
+        let drawable = if args.ok != 0 { (args.width, args.height) } else { p.size };
+        if args.ok != 0 && p.size != (0, 0) && p.size != drawable && !p.mem.drawable_warned {
+            p.mem.drawable_warned = true;
+            tracing::warn!(
+                frame,
+                from = format_args!("{}x{}", p.size.0, p.size.1),
+                to = format_args!("{}x{}", drawable.0, drawable.1),
+                "metal: the drawable's size changed during the run (said once; every long-frame line has drawable=)"
+            );
+        }
+        let pend = (args.lazy[0], args.lazy[1]);
+        if args.res_ok != 0 {
+            p.mem.res.note(&args.res_tot, args.res_n, &args.res, pend);
+        }
+        let mem_frame = queue::stats_timing_on().then(|| {
+            let (vm, host) = match bridge::task_events_host() {
+                Some((v, h)) => {
+                    let text = p.mem.vm_frame.map(|b| crate::diag_step::vm_text(&v, &b)).unwrap_or_default();
+                    p.mem.vm_frame = Some(v);
+                    (text, crate::diag_mem::host_text(&h))
+                }
+                None => Default::default(),
+            };
+            let res = if args.res_ok != 0 { crate::diag_mem::res_frame_text(args.res_n, &args.res, pend) } else { String::new() };
+            let reap = memory::reap_counts(false);
+            let reap0 = std::mem::replace(&mut p.mem.reap_frame, reap);
+            let ts = memory::tslow_counts();
+            let ts0 = std::mem::replace(&mut p.mem.ts_frame, ts);
+            (vm, host, res, (reap, reap0), (ts, ts0))
+        });
         let from = p.last_ticks;
         let gaps = (crate::diag_time::gaps_on() && from != 0)
             .then(|| p.gaps.scan(from, ticks, crate::diag_time::ns_per_tick()));
@@ -680,7 +733,12 @@ impl Metal {
             let (maps, bhist, slow, vm, copymax, verify) = steps_report
                 .take()
                 .map_or_else(Default::default, |m| (m.maps, m.bhist, m.slow_n.to_string(), m.vm, m.copymax, m.verify));
+            // mac: `vm=` every long frame now (the slow steps' own when on).
+            let (vm_mem, host, res, reap, ts) = mem_frame.unwrap_or_default();
+            let vm = if vm.is_empty() { vm_mem } else { vm };
             report_later(Box::new(move || {
+                let reap = crate::diag_mem::reap_text(&reap.0, &reap.1, ns_per_tick);
+                let tslow = crate::diag_mem::tslow_text(&ts.0, &ts.1);
                 let gaps = match &gaps {
                     Some(top) => crate::diag_gap::text_shared(top, ns_per_tick),
                     None => String::new(),
@@ -715,6 +773,11 @@ impl Metal {
                     vm = %vm,
                     copymax = %copymax,
                     verify = %verify,
+                    drawable = format_args!("{}x{}", drawable.0, drawable.1),
+                    res = %res,
+                    reap = %reap,
+                    tslow = %tslow,
+                    host = %host,
                     "metal long frame"
                 );
             }));
@@ -743,6 +806,24 @@ impl Metal {
             crate::hot_pages::log(frames);
             // mac: the DirectStorage request log's tail (nothing when off).
             crate::diag_ds::flush_due();
+            // mac: the window's memory side: the machine now and its
+            // VM counters over the window (one bridge call), the residency
+            // commits by path, `reap`'s sums and peaks, the translate slow path.
+            let (host, vm) = match bridge::task_events_host() {
+                Some((v, h)) => {
+                    let vm = p.mem.vm_window.map(|b| crate::diag_step::vm_text(&v, &b)).unwrap_or_default();
+                    p.mem.vm_window = Some(v);
+                    (crate::diag_mem::host_text(&h), vm)
+                }
+                None => Default::default(),
+            };
+            let res = p.mem.res.take_text();
+            let reap = memory::reap_counts(true);
+            let reap_text = crate::diag_mem::reap_text(&reap, &p.mem.reap_window, crate::diag_time::ns_per_tick());
+            p.mem.reap_window = reap;
+            let ts = memory::tslow_counts();
+            let tslow = crate::diag_mem::tslow_text(&ts, &p.mem.ts_window);
+            p.mem.ts_window = ts;
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -768,6 +849,12 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                host = %host,
+                vm = %vm,
+                res = %res,
+                reap = %reap_text,
+                tslow = %tslow,
+                xmem = %crate::diag_xmem::window_text(),
                 "metal frame summary"
             );
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {

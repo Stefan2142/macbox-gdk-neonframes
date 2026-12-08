@@ -1217,7 +1217,7 @@ impl MetalHeap {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         pages::name_holding(va, size);
-        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate(va, size) {
+        let (entry, wrap_id, null_view, missed_va) = match crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, va, size) {
             Some(p) => (
                 Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
                 p.wrap_id,
@@ -1275,7 +1275,7 @@ impl MetalHeap {
             let retry_now = {
                 note_missed_slot(page, heap_addr, index);
                 crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(missed_va, 1).is_some()
+                    && crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, missed_va, 1).is_some()
             };
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
@@ -1521,7 +1521,7 @@ impl MetalHeap {
             let retry_now = {
                 note_missed_slot(page, heap_addr, index);
                 crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(meta.missed_va, 1).is_some()
+                    && crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, meta.missed_va, 1).is_some()
             };
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
@@ -2004,7 +2004,7 @@ impl Drop for MetalHeap {
         }
         // Lists recorded or running may still read it: released and freed
         // frames on (`metal::memory::bury`).
-        crate::metal::memory::bury(self.handle);
+        crate::metal::memory::bury_as(self.handle, crate::metal::memory::Kind::Buffer);
         crate::metal::memory::bury_memory(self.entries.cast());
         let _ = self.bytes;
     }
@@ -2519,7 +2519,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
         let words = if unordered { 2 } else { 4 };
         d[1] == 1 && d[0] != 0 && d[8] & 1 == 0 && d[words + 3] == 0
     });
-    let place = crate::metal::memory::translate(at + offset, size);
+    let place = crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, at + offset, size);
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
@@ -2670,14 +2670,14 @@ fn shadow_typed_view(
     let mut tmp = Vec::new();
     let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
     let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
-        crate::metal::memory::bury(buf.handle);
+        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer);
         return Err(4);
     };
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
         crate::metal::memory::bury_view(v.handle);
-        crate::metal::memory::bury(buf.handle);
+        crate::metal::memory::bury_as(buf.handle, crate::metal::memory::Kind::Buffer);
         return Ok(existing.resource_id);
     }
     let id = v.resource_id;
@@ -2856,7 +2856,7 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
 /// address and size, or null where no wrap holds it.
 fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     let view = stand_in(0).unwrap_or(0);
-    match crate::metal::memory::translate(address, size) {
+    match crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.null_view = view;
@@ -3167,7 +3167,7 @@ mod tests {
         desc[10] = at as u32;
         desc[11] = (at >> 32) as u32;
         let e = entry(&View::Placed(false, resource, desc), false, &mut SlotMeta::default());
-        let base = crate::metal::memory::translate(at, 1).expect("wrapped").gpu;
+        let base = crate::metal::memory::translate_by(crate::metal::memory::Caller::Desc, at, 1).expect("wrapped").gpu;
         assert_eq!((e.gpu, e.metadata), (base + 0x40, 0x80));
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: ours, no longer used.

@@ -573,7 +573,7 @@ impl Recording {
                 return Some(p);
             }
         }
-        let (p, is_single) = crate::metal::memory::translate_checked(va, len)?;
+        let (p, is_single) = crate::metal::memory::translate_checked_by(crate::metal::memory::Caller::List, va, len)?;
         if is_single && va != 0 && (p.left as u64) >= len && p.offset >= p.wrap_offset && p.gpu >= p.wrap_offset {
             let start = va - p.wrap_offset;
             let end = va + p.left as u64;
@@ -2547,7 +2547,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         return;
     }
     with(this, |r| {
-        let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
+        let (to, from) = (crate::metal::memory::translate_by(crate::metal::memory::Caller::List, dst, len), crate::metal::memory::translate_by(crate::metal::memory::Caller::List, src, len));
         let (Some(to), Some(from)) = (to, from) else {
             return;
         };
@@ -3063,7 +3063,7 @@ impl Recording {
                 if !plain(&to) {
                     return false;
                 }
-                let place = crate::metal::memory::translate(base as u64 + offset, bytes);
+                let place = crate::metal::memory::translate_by(crate::metal::memory::Caller::List, base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     self.fresh_to(&to);
@@ -3107,7 +3107,7 @@ impl Recording {
                 if !plain(&from) {
                     return false;
                 }
-                let place = crate::metal::memory::translate(base as u64 + offset, bytes);
+                let place = crate::metal::memory::translate_by(crate::metal::memory::Caller::List, base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     self.fresh(&from);
