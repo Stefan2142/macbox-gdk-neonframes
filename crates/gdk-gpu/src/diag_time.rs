@@ -1,0 +1,1341 @@
+//! mac: stopwatch timers for the diagnostic build (`MACBOX_METAL_STATS=1`).
+//!
+//! A fixed set of named slots, each with the summed time, the number of
+//! timed calls and the longest single one (since the last frame and since
+//! the last 5-second line). A slot is timed by reading a clock on entry and
+//! exit (`let _t = diag_time::scope(Slot::X);`), or given a duration
+//! measured elsewhere ([`since`], [`add_ticks`]). Nothing here suspends a
+//! thread, takes a lock or allocates on the timed paths.
+//!
+//! Cost: with `MACBOX_METAL_STATS` unset (or `MACBOX_DIAG_TIMERS=0`) a scope
+//! is one relaxed atomic load and no clock read. With it set, two `rdtsc`
+//! reads (on x86-64, also under Rosetta: not Wine's clock, which is a call
+//! into its Unix side) and two to four relaxed atomic operations on the
+//! slot's own cache line. Ticks are turned into time only when a line is
+//! written, by the ratio of ticks to `Instant` since the timers started.
+//!
+//! Slots overlap: a call may sit inside another timed call (on the same
+//! thread, or a lock wait inside anything). A name `a.b` is a strict
+//! sub-part of slot `a` (it is measured inside it on the same thread);
+//! `lock.*` slots are contended waits only (a free lock is taken with a
+//! `try_lock` and not timed) and can lie inside any other slot. Sums are of
+//! all threads, so a slot can exceed the frame's time.
+//!
+//! The "metal long frame" line (`crate::metal`) appends, per slot whose
+//! time in that frame is at least 1 ms, `t.<name>=<ms>(n=<calls>,max=<ms>)`;
+//! the 5-second "metal diag timers" line gives per-frame averages and the
+//! window's longest call for every slot that ran.
+
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::time::Instant;
+
+macro_rules! slots {
+    ($($slot:ident = $name:literal, $doc:literal;)*) => {
+        /// A timed place (see the module text for overlaps).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(usize)]
+        pub enum Slot {
+            $(#[doc = $doc] $slot,)*
+        }
+        /// The slots' names, in [`Slot`] order.
+        pub const NAMES: &[&str] = &[$($name,)*];
+        /// Every slot, in order.
+        const ALL: &[Slot] = &[$(Slot::$slot,)*];
+    };
+}
+
+slots! {
+    // Queue calls of the title (its threads).
+    QExecute = "q.execute", "ExecuteCommandLists(X), whole, on the title's thread";
+    QExecuteUpload = "q.execute.upload", "the viewed-texture uploads in ExecuteCommandLists, with the wait for their lock";
+    // mac: the upload pass's parts (`crate::metal::texture`: the frame's full refresh and the mid-frame one of
+    // newly bound textures). `detile.*` are summed over the pool's threads, so they can exceed `detile`.
+    QExecuteUploadScan = "q.execute.upload.scan", "the full refresh walking VIEWED: a clean-bit poll per viewed texture, picking the ones to visit";
+    QExecuteUploadDetach = "q.execute.upload.detach", "dropping the write trackers of textures no longer viewed (every 8th frame)";
+    QExecuteUploadTrack = "q.execute.upload.track", "deciding per visited texture: filter, attach trackers to new ones, checksum the untracked";
+    QExecuteUploadTrackAttach = "q.execute.upload.track.attach", "the batched attach of write trackers to textures seen for the first time (track_many)";
+    // mac: `MACBOX_DIAG_UPLOAD_PROBES=1` only (`crate::diag_ds::probes_on`): the two probes of new textures, inside
+    // `track` in the batched pass (once per pass), in `take` for a pass of one texture.
+    QExecuteUploadProbeTracked = "q.execute.upload.probe.tracked", "MACBOX_DIAG_UPLOAD_PROBES: asking whether new textures' pages were watched already (the guard lock as reader; n = passes with new textures)";
+    QExecuteUploadProbeLead = "q.execute.upload.probe.lead", "MACBOX_DIAG_UPLOAD_PROBES: looking up DirectStorage's last write over new textures' pages, and keeping the leads (two mutexes; n = passes with new textures)";
+    QExecuteUploadTrackSum = "q.execute.upload.track.sum", "the sampled checksum of a texture of untracked memory (n = textures)";
+    QExecuteUploadTake = "q.execute.upload.take", "taking the write watch's state: tracker locks, clean checks, take_many (its steps: watch.take_many.*)";
+    QExecuteUploadDetile = "q.execute.upload.detile", "the detile phase, wall time on the title's thread (pool dispatch and the recording included)";
+    QExecuteUploadDetileVerify = "q.execute.upload.detile.verify", "a re-upload hashing its written pages against the last upload (the false-dirty check; n = textures, pool threads summed)";
+    QExecuteUploadDetileCopy = "q.execute.upload.detile.copy", "a texture with something to upload: reading, hashing whole subresources, detiling into staging (n = textures, pool threads summed)";
+    QExecuteUploadRecord = "q.execute.upload.record", "recording the upload commands into the stream (the bridge call itself is sw.uploads, on the submit worker)";
+    QExecuteUploadLate = "q.execute.upload.late", "the descriptor heaps' late entries (take_late)";
+    WatchTakeCollect = "watch.take_many.collect", "take_many: collecting each tracker's changed pages";
+    WatchTakeSort = "watch.take_many.sort", "take_many: sorting and joining the pages";
+    WatchTakeRead = "watch.take_many.read", "take_many: the pass under the guard lock as reader (pages still guarded: taken without a protection call)";
+    WatchTakeAsk = "watch.take_many.ask", "take_many: asking the system about pages of unknown protection";
+    WatchTakeProtect = "watch.take_many.protect", "take_many: guarding pages again (protection calls, per stripe)";
+    WatchTakeSplit = "watch.take_many.split", "take_many: splitting the taken pages into each request's runs";
+    WatchProbeLeadMap = "watch.probe.lead_map", "MACBOX_DIAG_UPLOAD_PROBES: the write-time table following a map, unmap or alias of title memory (its mutex, wait included; on the mapping thread)";
+    QExecutePump = "q.execute.pump", "the pump in ExecuteCommandLists: resolving segments and queueing batches";
+    QPresent = "q.present", "PresentX, whole, on the title's thread, until the present job is queued";
+    QPresentCapWait = "q.present.cap_wait", "PresentX waiting while two presents are queued";
+    QPresentRefit = "q.present.refit", "PresentX presenting itself (layer attach or refit): flush, reap, present";
+    QSignal = "q.signal", "a queue's Signal";
+    QWait = "q.wait", "a queue's fence Wait";
+    QRunReady = "q.run_ready", "run_ready: pay finished work and pump (PresentX, a fence's CPU Signal)";
+    QFlush = "q.flush_submits", "a thread waiting until the submit worker has committed everything queued";
+    QPageMappings = "q.page_mappings", "CopyPageMappings(Batch)X";
+    QPay = "q.pay", "paying what a finished serial owes (texbacks, writes, fence values), any thread";
+    // Fences and frame pacing.
+    FencePoll = "fence.poll", "ID3D12Fence::GetCompletedValue (its pump of held work)";
+    FenceSetEvent = "fence.set_event", "ID3D12Fence::SetEventOnCompletion";
+    TitleWaitGpu = "title.wait_gpu", "time an event from SetEventOnCompletion stayed unset (counted when set): an upper bound of the title's GPU waits";
+    TitleFrameWait = "title.frame_wait", "the frame-event wait (device 0x280), a sleep to the next tick";
+    // Command-list recording (title threads).
+    ListDraw = "list.draw", "DrawInstanced, DrawIndexedInstanced, DispatchMesh";
+    ListDispatch = "list.dispatch", "Dispatch(X)";
+    ListIndirect = "list.indirect", "ExecuteIndirect";
+    ListCopy = "list.copy", "CopyBufferRegion, CopyMemoryX, CopyTextureRegion(X), CopyResource(X), ResolveSubresource";
+    ListClear = "list.clear", "ClearRenderTargetView, ClearDepthStencilView, ClearUnorderedAccessView*";
+    ListBarrier = "list.barrier", "ResourceBarrier";
+    ListBind = "list.bind", "SetDescriptorHeaps and root tables and root views";
+    ListTargets = "list.targets", "OMSetRenderTargets";
+    ListClose = "list.close", "a command list's Close";
+    ListReset = "list.reset", "a command list's Reset(X)";
+    ListUpscale = "list.upscale", "recorded spatial or temporal upscales";
+    // Device calls: creation and release.
+    DevCreateResource = "dev.create_resource", "CreateCommitted/Placed/AtAddress resources";
+    DevCreateHeap = "dev.create_heap", "CreateHeap";
+    DevCreateDescHeap = "dev.create_desc_heap", "CreateDescriptorHeap";
+    DevCreateView = "dev.create_view", "Create CBV/SRV/UAV/RTV/DSV/sampler (also placed ones)";
+    DevCopyDescriptors = "dev.copy_descriptors", "CopyDescriptors(Simple)";
+    DevCreatePso = "dev.create_pso", "Create graphics/compute/stream pipeline states";
+    DevCreateList = "dev.create_list", "CreateCommandList(X) and CreateCommandAllocator";
+    DevReleaseResource = "dev.release_resource", "a resource's or heap's Release (its drop when the last)";
+    DevReleaseOther = "dev.release_other", "a pipeline's or descriptor heap's Release";
+    PsoWait = "pso.wait", "a draw or dispatch waiting for an unfinished pipeline (its frame budget)";
+    // Metal objects through the bridge (any thread).
+    BridgeTexture = "bridge.texture", "new MTLTexture";
+    BridgeView = "bridge.view", "new texture view or typed buffer view";
+    BridgeWrap = "bridge.wrap", "wrapping memory as an MTLBuffer";
+    BridgeNewBuffer = "bridge.new_buffer", "new shared MTLBuffer";
+    BridgeRelease = "bridge.release", "releasing a bridge handle";
+    BridgePipeline = "bridge.pipeline", "making a compute or render pipeline (convert and build)";
+    TexLookup = "tex.lookup", "finding the Metal texture of a title texture (texture(), texture_as(); makes it on first use)";
+    TexMake = "tex.make", "making the Metal texture of a title texture (first use or more usage)";
+    // Title memory under Metal.
+    MemWrap = "mem.wrap", "wrapping committed title memory (metal::memory::wrap)";
+    MemWrapSlice = "mem.wrap_slice", "wrapping a slice of a physical heap";
+    MemUnwrap = "mem.unwrap", "unwrapping title memory before it is freed (metal_memory_unmapping)";
+    MemUnwrapDeferred = "mem.unwrap_deferred", "unwrapping physical views with a deferred GPU wait";
+    MemTranslateSlow = "mem.translate_slow", "a translate missing the thread's wrap cache (WRAPS read, spans)";
+    MemEvictSpans = "mem.evict_spans", "evicting cold spans (under BUILDING.write)";
+    MemEvictSpansSelect = "mem.evict_spans.select", "mem.evict_spans choosing candidates (SPANS.read, a snapshot)";
+    MemEvictSpansSelectWait = "mem.evict_spans.select.lock_wait", "mem.evict_spans.select taking SPANS.read (wait included; ~0 when free)";
+    MemEvictSpansSelectSnap = "mem.evict_spans.select.snap", "mem.evict_spans.select copying every span's key and age under SPANS.read";
+    MemEvictSpansSelectPick = "mem.evict_spans.select.pick", "mem.evict_spans.select sorting the copy and picking (still under SPANS.read)";
+    MemEvictSpansLocked = "mem.evict_spans.locked", "mem.evict_spans under BUILDING.write and SPANS.write (their waits included): removing spans, wrap_gone";
+    MemEvictSpansLockedBuildingWait = "mem.evict_spans.locked.building_wait", "mem.evict_spans.locked taking BUILDING.write (wait included; ~0 when free)";
+    MemEvictSpansLockedSpansWait = "mem.evict_spans.locked.spans_wait", "mem.evict_spans.locked taking SPANS.write under BUILDING.write (wait included)";
+    MemEvictSpansLockedHold = "mem.evict_spans.locked.hold", "mem.evict_spans.locked holding both locks: the candidates' loop and the new longest span";
+    MemEvictSpansLockedLiveUses = "mem.evict_spans.locked.live_uses", "has_live_uses of a candidate, under both locks (n = candidates old enough)";
+    MemEvictSpansLockedLiveUsesClone = "mem.evict_spans.locked.live_uses.clone", "has_live_uses copying the wrap's use list and the table of live heaps (two mutexes; n = candidates with uses)";
+    MemEvictSpansLockedWrapGone = "mem.evict_spans.locked.wrap_gone", "wrap_gone of a removed span, under both locks (n = spans evicted)";
+    MemEvictSpansLockedMax = "mem.evict_spans.locked.span_max", "finding the longest span left (a walk of SPANS, under both locks)";
+    MemEvictSpansBury = "mem.evict_spans.bury", "mem.evict_spans burying views and wraps of removed spans";
+    MemEvictSpansUnmap = "mem.evict_spans.unmap", "mem.evict_spans unmapping or deferring their page-table ids";
+    Reap = "reap", "memory::reap once a frame (present path): evictions every 30th frame, the grave";
+    ReapEvictTextures = "reap.evict_textures", "reap evicting unused textures (every 30th frame)";
+    ReapEvictTexturesScan = "reap.evict_textures.scan", "summing live and unused bytes over every texture (each TEXTURES shard as reader)";
+    ReapEvictTexturesCands = "reap.evict_textures.cands", "listing the unused textures old enough (a second walk, each shard as reader)";
+    ReapEvictTexturesSort = "reap.evict_textures.sort", "sorting the candidates by last use, picking, sorting the picks by shard";
+    ReapEvictTexturesRemove = "reap.evict_textures.remove", "removing the picks, shard by shard as writer (n = shards; waits included)";
+    ReapEvictTexturesRemoveWait = "reap.evict_textures.remove.lock_wait", "reap.evict_textures.remove taking a TEXTURES shard as writer (wait included; ~0 when free)";
+    ReapEvictTexturesIndex = "reap.evict_textures.index", "removing the picks from BY_MEMORY (its mutex, wait included)";
+    ReapEvictTexturesDrop = "reap.evict_textures.drop", "dropping the evicted textures, no lock of ours held: their write trackers (the guard lock), burying handles and views";
+    ReapRelease = "reap.release", "reap releasing the grave's handles and memory";
+    PresentBridge = "present.bridge", "Metal::present: the bridge's present call (drawable, encode, commit), any thread";
+    PresentReport = "present.report", "Metal::present after the bridge call: frame lines, timers, gap scan";
+    SwPresentRelease = "sw.present.release", "a present job dropping its textures and waking PresentX";
+    MemDetachView = "mem.detach_view", "metal_detach_view (xmem remaps)";
+    GpuWaitSerial = "gpu.wait_serial", "a CPU wait for a Metal serial (unmaps, remaps, frees)";
+    WatchRemapped = "watch.remapped", "title_memory_remapped (the write watch, as writer of the guard lock)";
+    // XMem calls of the title.
+    XmemValloc = "xmem.valloc", "XMemVirtualAlloc";
+    XmemVfree = "xmem.vfree", "the title's VirtualFree (hooked)";
+    XmemAllocDefault = "xmem.alloc_default", "XMemAllocDefault";
+    XmemFreeDefault = "xmem.free_default", "XMemFreeDefault";
+    XmemPhysAlloc = "xmem.phys_alloc", "XMemAllocatePhysicalPages";
+    XmemPhysFree = "xmem.phys_free", "XMemFreePhysicalPages";
+    XmemMap = "xmem.map", "XMemMapPhysicalPages (and each page of the Scatter form)";
+    XmemMapAlias = "xmem.map_alias", "the GPU page-mapping copies' remaps (map_alias)";
+    // DirectStorage.
+    TitleWaitDs = "title.wait_ds", "time a DirectStorage status entry stayed pending from EnqueueStatus (counted when written): an upper bound of the title's streaming waits";
+    DsEnqueue = "ds.enqueue", "EnqueueRequest/EnqueueStatus on the title's thread";
+    DsEnqueueFullWait = "ds.enqueue.full_wait", "EnqueueRequest/Status blocked on a full queue";
+    DsSubmit = "ds.submit", "a DirectStorage queue's Submit";
+    DsClose = "ds.close", "closing a DirectStorage queue (waits for running reads)";
+    DsWorker = "ds.worker", "a worker's whole request (read, inflate/unpack, write), off the title's threads";
+    DsWorkerRead = "ds.worker.read", "a worker reading the source file";
+    DsWorkerInflate = "ds.worker.inflate", "a worker inflating zlib data";
+    DsWorkerBcpack = "ds.worker.bcpack", "a worker unpacking BCPack data";
+    DsWorkerPages = "ds.worker.pages", "a worker finding or writing a request's physical pages (xmem table, GPU waits)";
+    DsWorkerPagesLockWait = "ds.worker.pages.lock_wait", "ds.worker.pages taking PHYSICAL (wait included; ~0 when free)";
+    DsWorkerPagesGpuWait = "ds.worker.pages.gpu_wait", "ds.worker.pages waiting for a Metal serial (pages unmapped from in-flight work)";
+    DsWorkerPagesView = "ds.worker.pages.view", "ds.worker.pages mapping the section's view of the pages";
+    DsWorkerPagesCopy = "ds.worker.pages.copy", "ds.worker.pages copying decoded bytes into the pages (requests not written in place)";
+    DsWorkerReport = "ds.worker.report", "a worker telling title views where written pages show (PHYSICAL lookup, watch); after the decode for in-place requests";
+    // After `ds.worker.report`: not one of the request split's parts ([`DS_PARTS`]).
+    DsWorkerHash = "ds.worker.hash", "a worker hashing a BCPack request's decoded bytes for the request log (MACBOX_DIAG_DS_HASH=1 only; outside ds.worker.bcpack)";
+    DsWorkerProbeWrote = "ds.worker.probe.wrote", "MACBOX_DIAG_UPLOAD_PROBES: a worker noting when it wrote title pages, for lead_ms (the write-time table's mutex, wait included; inside ds.worker.report for page destinations)";
+    // Files.
+    FileRead = "file.read", "the title's ReadFile";
+    FileFread = "file.fread", "the title's fread";
+    FileOpen = "file.open", "the title's CreateFile(W/A/2)";
+    // Lock waits (contended only).
+    LockQueueState = "lock.queue_state", "the Metal queues' held-work lock";
+    LockUpload = "lock.upload", "the viewed-texture upload lock";
+    LockSubmitQ = "lock.submit_q", "the submit worker's job queue lock";
+    LockCompletion = "lock.completion", "the owed-serials lock";
+    LockBuildingR = "lock.building_r", "BUILDING.read (batch building)";
+    LockBuildingW = "lock.building_w", "BUILDING.write (wrap, unwrap, span eviction)";
+    LockPresenting = "lock.presenting", "Metal::present's own lock (a refit present on a title thread against the submit worker's)";
+    LockWrapsR = "lock.wraps_r", "WRAPS.read on a translate slow path";
+    LockViewsR = "lock.views_r", "the descriptor views lock, as reader";
+    LockViewsW = "lock.views_w", "the descriptor views lock, as writer";
+    LockTexShardW = "lock.tex_shard_w", "a texture shard as writer (texture made)";
+    LockXmemPhysical = "lock.xmem_physical", "XMem's physical-page table";
+    LockDsLanes = "lock.ds_lanes", "DirectStorage's lanes (title enqueue/submit and its workers)";
+    // Lock holds (every acquisition; with the timers on).
+    HoldXmemPhysical = "hold.xmem_physical", "XMem's physical-page table (PHYSICAL) held, per acquisition, any holder";
+    HoldXmemPhysicalMap = "hold.xmem_physical.map", "PHYSICAL held by XMemMapPhysicalPages(Scatter)";
+    HoldXmemPhysicalMapUnmap = "hold.xmem_physical.map.unmap", "XMemMapPhysicalPages under PHYSICAL: unmapping what was there (Metal unwrap, Wine unmap, watch updates)";
+    HoldXmemPhysicalMapWine = "hold.xmem_physical.map.wine_map", "XMemMapPhysicalPages under PHYSICAL: the Wine calls mapping the section (VirtualFree, MapViewOfFile3, commit; unmap on failure)";
+    HoldXmemPhysicalMapAliasView = "hold.xmem_physical.map.alias_view", "XMemMapPhysicalPages under PHYSICAL: the Metal heap's alias_view of the range";
+    HoldXmemPhysicalMapGpuWait = "hold.xmem_physical.map.gpu_wait", "XMemMapPhysicalPages under PHYSICAL: a wait for a Metal serial (pages unmapped from in-flight work)";
+    HoldXmemPhysicalMapRemapped = "hold.xmem_physical.map.remapped", "XMemMapPhysicalPages under PHYSICAL: title_memory_remapped (guard lock as writer)";
+    HoldXmemPhysicalMapAliased = "hold.xmem_physical.map.aliased", "XMemMapPhysicalPages under PHYSICAL: title_memory_aliased_many";
+    HoldXmemPhysicalMapAlias = "hold.xmem_physical.map_alias", "PHYSICAL held by map_alias (the GPU's page-mapping copies)";
+    HoldXmemPhysicalMapAliasUnmap = "hold.xmem_physical.map_alias.unmap", "map_alias under PHYSICAL: unmapping what was there";
+    HoldXmemPhysicalMapAliasWine = "hold.xmem_physical.map_alias.wine_map", "map_alias under PHYSICAL: the Wine calls mapping the section";
+    HoldXmemPhysicalMapAliasAliasView = "hold.xmem_physical.map_alias.alias_view", "map_alias under PHYSICAL: the Metal heap's alias_view";
+    HoldXmemPhysicalMapAliasGpuWait = "hold.xmem_physical.map_alias.gpu_wait", "map_alias under PHYSICAL: a wait for a Metal serial";
+    HoldXmemPhysicalMapAliasRemapped = "hold.xmem_physical.map_alias.remapped", "map_alias under PHYSICAL: title_memory_remapped";
+    HoldXmemPhysicalMapAliasAliased = "hold.xmem_physical.map_alias.aliased", "map_alias under PHYSICAL: title_memory_aliased_many";
+    HoldXmemPhysicalDs = "hold.xmem_physical.ds", "PHYSICAL held by DirectStorage's page lookups (runs, shown_at, unknown_pages)";
+    HoldXmemPhysicalOther = "hold.xmem_physical.other", "PHYSICAL held by anything else (allocate, free, VirtualFree's unmap, lookups)";
+    HoldGuardW = "hold.guard_w", "the write watch's guard lock held as writer, per acquisition";
+    HoldGuardWRemapped = "hold.guard_w.remapped", "the guard lock held as writer by title_memory_remapped";
+    HoldGuardWFault = "hold.guard_w.fault", "the guard lock held as writer by the write fault handler";
+    HoldGuardWOther = "hold.guard_w.other", "the guard lock held as writer by any other site (the stats line's guard sites name them by line)";
+    HoldGuardRLong = "hold.guard_r_long", "the guard lock held as reader for 1 ms or more (only those; MACBOX_NMT_COPIES=locks)";
+    HoldViewsW = "hold.views_w", "the descriptor views lock held as writer, per acquisition";
+    HoldViewsWRecord = "hold.views_w.record", "the views lock held as writer by record_entry (a new entry)";
+    HoldViewsWRecordWrite = "hold.views_w.record.handle_write", "record_entry under the views lock: the unaligned write of the record into the descriptor slot (can fault into the write watch)";
+    HoldViewsWRecordGrow = "hold.views_w.record.grow", "record_entry under the views lock: a push that grew views.list's capacity";
+    HoldViewsWForget = "hold.views_w.forget", "the views lock held as writer by forget (a resource released)";
+    HoldBuildingR = "hold.building_r", "BUILDING held as reader, per acquisition";
+    HoldBuildingRPump = "hold.building_r.pump", "BUILDING held as reader by the queue's pump (segment resolve)";
+    HoldBuildingRDescSync = "hold.building_r.desc_sync", "BUILDING held as reader by a descriptor heap's sync_changed";
+    HoldBuildingRDescMirror = "hold.building_r.desc_mirror", "BUILDING held as reader by a descriptor heap's mirror (one slot)";
+    HoldBuildingW = "hold.building_w", "BUILDING held as writer, per acquisition";
+    HoldBuildingWEvict = "hold.building_w.evict_spans", "BUILDING held as writer by evict_cold_spans";
+    HoldBuildingWWrap = "hold.building_w.wrap", "BUILDING held as writer by wrap / wrap_slice";
+    HoldBuildingWUnwrap = "hold.building_w.unwrap", "BUILDING held as writer by unwrap";
+    HoldBuildingWUnwrapDeferred = "hold.building_w.unwrap_deferred", "BUILDING held as writer by unwrap_deferred(_batch)";
+    // The submit worker ("macbox metal submit").
+    SwTake = "sw.take", "taking the next job once woken: merging batches, the 1 ms wait for a batch behind uploads";
+    SwBatch = "sw.batch", "a batch job, whole";
+    SwBatchCommit = "sw.batch.commit", "encoding and committing a batch through the bridge";
+    SwBatchEmpty = "sw.batch.empty", "an empty batch: paying at once and pumping";
+    SwUploads = "sw.uploads", "an uploads job (encode and commit)";
+    SwSignal = "sw.signal", "a signal job";
+    SwPresent = "sw.present", "a present job, whole (reap, the bridge's present, the frame lines)";
+    SwSync = "sw.sync", "a flush job";
+    // The completion thread ("macbox metal completion").
+    CmpWork = "cmp.work", "the completion thread paying and pumping after a serial (not its waits)";
+    CmpPoll = "cmp.poll", "the completion thread's held-work poll";
+}
+
+const COUNT: usize = NAMES.len();
+
+/// Per slot: whether its scopes go to the event trace ([`trace_mode`]).
+static TRACED: [bool; COUNT] = {
+    let mut t = [false; COUNT];
+    let mut i = 0;
+    while i < COUNT {
+        t[i] = trace_mode(ALL[i]) != 0;
+        i += 1;
+    }
+    t
+};
+
+/// A slot's counters, on a cache line of its own (title threads time the
+/// same slots at once).
+#[repr(align(64))]
+struct Cell {
+    total: AtomicU64,
+    count: AtomicU64,
+    max_frame: AtomicU64,
+    max_window: AtomicU64,
+}
+
+static CELLS: [Cell; COUNT] = [const {
+    Cell { total: AtomicU64::new(0), count: AtomicU64::new(0), max_frame: AtomicU64::new(0), max_window: AtomicU64::new(0) }
+}; COUNT];
+
+/// 0: not asked yet; else [`ASKED`] and what runs: the timers, the gap
+/// tracker (`crate::diag_gap`), the event trace (`crate::diag_trace`).
+static STATE: AtomicU8 = AtomicU8::new(0);
+const ASKED: u8 = 1;
+const TIMERS: u8 = 2;
+const GAPS: u8 = 4;
+const TRACE: u8 = 8;
+
+/// [`STATE`], asked once.
+#[inline]
+fn state() -> u8 {
+    match STATE.load(Relaxed) {
+        0 => {
+            init();
+            STATE.load(Relaxed)
+        }
+        s => s,
+    }
+}
+
+/// Whether the timers run (one relaxed load once asked).
+#[inline]
+pub fn on() -> bool {
+    state() & TIMERS != 0
+}
+
+/// Whether the gap tracker runs (`MACBOX_DIAG_GAPS`, on with the timers
+/// unless `0`; one relaxed load once asked).
+#[inline]
+pub fn gaps_on() -> bool {
+    state() & GAPS != 0
+}
+
+/// Whether the event trace runs (`MACBOX_DIAG_TRACE=<file>`, with the
+/// timers; one relaxed load once asked).
+#[inline]
+pub fn trace_on() -> bool {
+    state() & TRACE != 0
+}
+
+/// The event trace stopped for good (its size cap or time limit): its
+/// switch off.
+pub(crate) fn trace_stopped() {
+    STATE.fetch_and(!TRACE, Relaxed);
+}
+
+/// The clock, whatever the switches (for the trace's start, which runs
+/// before they are set).
+pub(crate) fn raw_now() -> u64 {
+    ticks()
+}
+
+/// One millisecond in ticks (set when the timers start, refined by every
+/// 5-second line; `u64::MAX` before).
+static MS_TICKS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// One millisecond in ticks (see [`MS_TICKS`]).
+#[inline]
+pub fn ms_ticks() -> u64 {
+    MS_TICKS.load(Relaxed)
+}
+
+/// Refines [`ms_ticks`] (and the gap tracker's thresholds) from
+/// [`ns_per_tick`]'s longer base; for the 5-second line.
+pub fn retune() {
+    let npt = ns_per_tick();
+    if npt.is_finite() && npt > 0.0 {
+        MS_TICKS.store(((1e6 / npt) as u64).max(1), Relaxed);
+        crate::diag_gap::retune(npt);
+        crate::diag_trace::retune(npt);
+    }
+}
+
+/// [`on`] without asking (for exception handlers: never the first call).
+#[inline]
+pub(crate) fn timers_running() -> bool {
+    STATE.load(Relaxed) & TIMERS != 0
+}
+
+/// [`gaps_on`] without asking (for exception handlers: never the first
+/// call, which reads the environment).
+#[inline]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn gaps_running() -> bool {
+    STATE.load(Relaxed) & GAPS != 0
+}
+
+#[cold]
+fn init() -> bool {
+    let set = |v: &str| std::env::var_os(v).is_some_and(|v| v != "0");
+    let on = set("MACBOX_METAL_STATS") && std::env::var_os("MACBOX_DIAG_TIMERS").is_none_or(|v| v != "0");
+    let gaps = on && std::env::var_os("MACBOX_DIAG_GAPS").is_none_or(|v| v != "0");
+    let mut npt = 1.0;
+    if on {
+        base();
+        npt = calibrate();
+        MS_TICKS.store(((1e6 / npt) as u64).max(1), Relaxed);
+        if gaps {
+            let ms = std::env::var("MACBOX_DIAG_GAP_MS").ok().and_then(|v| v.trim().parse::<f64>().ok());
+            crate::diag_gap::configure(ms.unwrap_or(20.0), npt);
+        }
+    }
+    let trace = on && crate::diag_trace::start(npt);
+    let state = ASKED
+        | if on { TIMERS } else { 0 }
+        | if gaps { GAPS } else { 0 }
+        | if trace { TRACE } else { 0 };
+    if STATE.compare_exchange(0, state, Relaxed, Relaxed).is_ok() && on {
+        // The cost of a read of each clock, for the overhead estimate.
+        let reads = 1000u32;
+        let at = Instant::now();
+        let mut sink = 0u64;
+        for _ in 0..reads {
+            sink = sink.wrapping_add(ticks());
+        }
+        let tick_ns = at.elapsed().as_nanos() as f64 / f64::from(reads);
+        let at = Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(Instant::now());
+        }
+        let instant_ns = at.elapsed().as_nanos() as f64 / 100.0;
+        std::hint::black_box(sink);
+        READ_COSTS[0].store(tick_ns.to_bits(), Relaxed);
+        READ_COSTS[1].store(instant_ns.to_bits(), Relaxed);
+    }
+    on
+}
+
+/// What one read of the timers' clock and one of `Instant` cost at start (ns,
+/// as `f64` bits).
+static READ_COSTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The clock, its cost per read, an `Instant` read's, and the tick length,
+/// for the 5-second line.
+pub fn clock_text() -> String {
+    let [tick, instant] = READ_COSTS.each_ref().map(|c| f64::from_bits(c.load(Relaxed)));
+    format!(
+        "clock={} read_ns={tick:.1} instant_read_ns={instant:.1} ns_per_tick={:.4}",
+        if cfg!(target_arch = "x86_64") { "rdtsc" } else { "instant" },
+        ns_per_tick()
+    )
+}
+
+/// Tests: turn the timers on or off (the gap tracker off).
+#[cfg(test)]
+pub(crate) fn force(on: bool) {
+    base();
+    STATE.store(if on { ASKED | TIMERS } else { ASKED }, Relaxed);
+}
+
+/// Tests: the timers and the event trace's switch on (no file: records go
+/// to `diag_trace::collect` or nowhere), with the thresholds given (µs).
+#[cfg(test)]
+pub(crate) fn force_trace(hold_us: u64, wait_us: u64, scope_us: u64) {
+    base();
+    crate::diag_trace::set_thresholds(hold_us, wait_us, scope_us);
+    STATE.store(ASKED | TIMERS | TRACE, Relaxed);
+}
+
+/// Tests: the timers and the gap tracker on, with gaps from `gap_ms`.
+#[cfg(test)]
+pub(crate) fn force_gaps(gap_ms: f64) {
+    base();
+    crate::diag_gap::configure(gap_ms, calibrate());
+    STATE.store(ASKED | TIMERS | GAPS, Relaxed);
+}
+
+/// Nanoseconds per tick over a 2 ms spin (once, at start, for thresholds
+/// in ticks before [`ns_per_tick`] has a long base).
+#[cold]
+fn calibrate() -> f64 {
+    if !cfg!(target_arch = "x86_64") {
+        return 1.0;
+    }
+    let (at, t0) = (Instant::now(), raw_ticks());
+    while at.elapsed() < std::time::Duration::from_millis(2) {
+        std::hint::spin_loop();
+    }
+    let (dn, dt) = (at.elapsed().as_nanos() as f64, raw_ticks().saturating_sub(t0));
+    if dt == 0 { 1.0 } else { dn / dt as f64 }
+}
+
+/// When the timers started, by both clocks.
+fn base() -> &'static (Instant, u64) {
+    static BASE: OnceLock<(Instant, u64)> = OnceLock::new();
+    BASE.get_or_init(|| (Instant::now(), raw_ticks()))
+}
+
+#[inline]
+fn raw_ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: rdtsc exists on every x86-64 CPU (and under Rosetta).
+        unsafe { std::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    }
+}
+
+#[inline]
+fn ticks() -> u64 {
+    raw_ticks()
+}
+
+/// Nanoseconds per tick, from both clocks since the timers started.
+pub fn ns_per_tick() -> f64 {
+    if !cfg!(target_arch = "x86_64") {
+        return 1.0;
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (at, t0) = *base();
+    let dt = ticks().saturating_sub(t0);
+    let dn = at.elapsed().as_nanos() as f64;
+    if dt == 0 || dn < 1e6 {
+        let last = f64::from_bits(LAST.load(Relaxed));
+        return if last > 0.0 { last } else { 1.0 };
+    }
+    let r = dn / dt as f64;
+    LAST.store(r.to_bits(), Relaxed);
+    r
+}
+
+/// A clock read for [`since`]; 0 while the timers are off.
+#[inline]
+pub fn now() -> u64 {
+    if on() { ticks() } else { 0 }
+}
+
+/// Adds the time from `start` ([`now`]) to `slot`; nothing for a 0 start.
+#[inline]
+pub fn since(slot: Slot, start: u64) {
+    if start != 0 {
+        add_ticks(slot, ticks().saturating_sub(start));
+    }
+}
+
+/// mac: DirectStorage's per-request split: the `ds.worker*` slots' ticks
+/// on this thread since [`ds_request_begin`] (one compare per timed call
+/// elsewhere).
+const DS_FIRST: usize = Slot::DsWorker as usize;
+/// The `ds.worker*` slots, in order (`ds.worker` itself first).
+pub const DS_PARTS: usize = Slot::DsWorkerReport as usize - DS_FIRST + 1;
+
+thread_local! {
+    static DS_ACC: [std::cell::Cell<u64>; DS_PARTS] = const { [const { std::cell::Cell::new(0) }; DS_PARTS] };
+}
+
+/// mac: starts a DirectStorage request's split on this thread.
+pub fn ds_request_begin() {
+    let _ = DS_ACC.try_with(|a| a.iter().for_each(|c| c.set(0)));
+}
+
+/// mac: the `ds.worker*` slots' ticks on this thread since
+/// [`ds_request_begin`] (in slot order, `ds.worker` first: it is counted
+/// when its scope ends).
+pub fn ds_request_parts() -> [u64; DS_PARTS] {
+    DS_ACC.try_with(|a| std::array::from_fn(|i| a[i].get())).unwrap_or([0; DS_PARTS])
+}
+
+/// Adds one timed call of `ticks` to `slot`.
+#[inline]
+pub fn add_ticks(slot: Slot, ticks: u64) {
+    if (slot as usize).wrapping_sub(DS_FIRST) < DS_PARTS {
+        let _ = DS_ACC.try_with(|a| {
+            let c = &a[slot as usize - DS_FIRST];
+            c.set(c.get() + ticks);
+        });
+    }
+    let c = &CELLS[slot as usize];
+    c.total.fetch_add(ticks, Relaxed);
+    c.count.fetch_add(1, Relaxed);
+    if ticks > c.max_frame.load(Relaxed) {
+        c.max_frame.fetch_max(ticks, Relaxed);
+    }
+    if ticks > c.max_window.load(Relaxed) {
+        c.max_window.fetch_max(ticks, Relaxed);
+    }
+}
+
+/// Times its own life into a slot (see [`scope`]). Not `Send`: the gap
+/// tracker counts a thread's open scopes.
+#[must_use = "a scope times until it is dropped"]
+pub struct Scope {
+    slot: Slot,
+    start: u64,
+    /// Counted by the gap tracker (`crate::diag_gap`) on this thread.
+    tracked: bool,
+    /// How it goes to the event trace (`crate::diag_trace`): 0 not, else
+    /// [`TRACE_ALWAYS`], [`TRACE_LONG`], or [`TRACE_WINDOW`] with its
+    /// window open.
+    trace: u8,
+    /// Its size for the trace record.
+    arg: u64,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Scope {
+    #[inline]
+    fn drop(&mut self) {
+        if self.start != 0 {
+            let end = ticks();
+            add_ticks(self.slot, end.saturating_sub(self.start));
+            if self.tracked {
+                crate::diag_gap::exit(self.slot, end);
+            }
+            if self.trace != 0 {
+                use crate::diag_trace::{Ev, Keep, Rec, record, scope_long, window_close};
+                let len = end.saturating_sub(self.start);
+                let r = Rec::new(self.start, Ev::Span, self.slot as u16, len, self.arg);
+                match self.trace {
+                    TRACE_ALWAYS => record(r, Keep::Plain),
+                    TRACE_WINDOW => {
+                        window_close(true, scope_long(len), r);
+                    }
+                    _ => record(r, if scope_long(len) { Keep::Seed } else { Keep::Defer }),
+                }
+            }
+            if matches!(
+                self.slot,
+                Slot::BridgeTexture
+                    | Slot::BridgeView
+                    | Slot::BridgeWrap
+                    | Slot::BridgeNewBuffer
+                    | Slot::BridgeRelease
+                    | Slot::BridgePipeline
+                    | Slot::SwBatchCommit
+                    | Slot::PresentBridge
+            ) && end.saturating_sub(self.start) >= ms_ticks().saturating_mul(20)
+            {
+                slow_call(self.slot, end.saturating_sub(self.start));
+            }
+        }
+    }
+}
+
+/// Times from now until the returned guard is dropped. With the gap
+/// tracker on, also an entry into our layer (`crate::diag_gap`).
+#[inline]
+pub fn scope(slot: Slot) -> Scope {
+    scope_with(slot, 0)
+}
+
+/// [`scope`], with `arg` (a size: bytes or pages) for the event trace's
+/// record.
+#[inline]
+pub fn scope_with(slot: Slot, arg: u64) -> Scope {
+    let s = state();
+    if s & TIMERS == 0 {
+        return Scope { slot, start: 0, tracked: false, trace: 0, arg: 0, _thread: std::marker::PhantomData };
+    }
+    let start = ticks();
+    let tracked = s & GAPS != 0 && crate::diag_gap::enter(slot, start);
+    let trace = match if s & TRACE != 0 { trace_mode(slot) } else { 0 } {
+        TRACE_WINDOW if !crate::diag_trace::window_open() => TRACE_LONG,
+        m => m,
+    };
+    Scope { slot, start, tracked, trace, arg, _thread: std::marker::PhantomData }
+}
+
+/// [`trace_mode`]: always written (one record: start and length).
+const TRACE_ALWAYS: u8 = 1;
+/// Written if it lasted `MACBOX_DIAG_TRACE_SCOPE_US` or more; else kept
+/// with the window it is in (`crate::diag_trace::window_open`), if any.
+const TRACE_LONG: u8 = 2;
+/// As [`TRACE_LONG`], and a window: what is deferred inside it is written
+/// with it.
+const TRACE_WINDOW: u8 = 3;
+
+/// How a slot's scopes go to the event trace (0: not at all). Always: the
+/// scopes that structure the frame (the queue's entry points and their
+/// parts, the submit worker's jobs, present, the title's frame wait, reap,
+/// span eviction). A window: a DirectStorage request (`ds.worker`; its
+/// stages are kept with it). By length: XMem's map calls and the steps
+/// under PHYSICAL (inside the PHYSICAL hold's window: kept with it),
+/// DirectStorage's stages, the write watch's remap, GPU waits, wraps and
+/// unwraps, texture making and the bridge's object calls. Not the per-draw
+/// ones; lock waits and holds have records of their own.
+const fn trace_mode(slot: Slot) -> u8 {
+    use Slot::*;
+    match slot {
+        QExecute | QExecuteUpload | QExecutePump | QPresent | QPresentCapWait | QFlush | QPageMappings | TitleFrameWait
+        | SwTake | SwBatch | SwBatchCommit | SwBatchEmpty | SwUploads | SwSignal | SwPresent | SwSync
+        | SwPresentRelease | PresentBridge | PresentReport | Reap | ReapEvictTextures | ReapRelease | MemEvictSpans
+        | MemEvictSpansSelect | MemEvictSpansLocked | MemEvictSpansBury | MemEvictSpansUnmap => TRACE_ALWAYS,
+        DsWorker => TRACE_WINDOW,
+        _ if traced_by_length(slot) => TRACE_LONG,
+        _ => 0,
+    }
+}
+
+const fn traced_by_length(slot: Slot) -> bool {
+    use Slot::*;
+    matches!(
+        slot,
+        XmemMap
+            | XmemMapAlias
+            | XmemPhysAlloc
+            | XmemPhysFree
+            | XmemVfree
+            | HoldXmemPhysicalMapUnmap
+            | HoldXmemPhysicalMapWine
+            | HoldXmemPhysicalMapAliasView
+            | HoldXmemPhysicalMapGpuWait
+            | HoldXmemPhysicalMapRemapped
+            | HoldXmemPhysicalMapAliased
+            | HoldXmemPhysicalMapAliasUnmap
+            | HoldXmemPhysicalMapAliasWine
+            | HoldXmemPhysicalMapAliasAliasView
+            | HoldXmemPhysicalMapAliasGpuWait
+            | HoldXmemPhysicalMapAliasRemapped
+            | HoldXmemPhysicalMapAliasAliased
+            | DsWorkerPages
+            | DsWorkerPagesLockWait
+            | DsWorkerPagesGpuWait
+            | DsWorkerPagesView
+            | DsWorkerPagesCopy
+            | DsWorkerReport
+            | WatchRemapped
+            | GpuWaitSerial
+            | MemUnwrap
+            | MemUnwrapDeferred
+            | BridgeTexture
+            | BridgeView
+            | BridgeWrap
+            | BridgeNewBuffer
+            | BridgePipeline
+            | TexMake
+            | MemWrap
+            | MemWrapSlice
+            | HoldViewsWRecordWrite
+            | HoldViewsWRecordGrow
+    )
+}
+
+/// `m`'s lock; a wait for it (it was held) is timed into `slot`.
+#[inline]
+pub fn lock<T>(m: &Mutex<T>, slot: Slot) -> MutexGuard<'_, T> {
+    lock_as(m, slot, 0)
+}
+
+/// [`lock`]; `role` (the waiter's, see `crate::diag_trace::Ev::Wait`) for
+/// the event trace.
+#[inline]
+pub fn lock_as<T>(m: &Mutex<T>, slot: Slot, role: u8) -> MutexGuard<'_, T> {
+    match m.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let _t = scope(slot);
+            let w = wait_begin(lock_of(slot), role, Some(slot));
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            wait_end(w);
+            g
+        }
+    }
+}
+
+/// `l` as reader; a wait is timed into `slot`.
+#[inline]
+pub fn read<T>(l: &RwLock<T>, slot: Slot) -> RwLockReadGuard<'_, T> {
+    match l.try_read() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let _t = scope(slot);
+            let w = wait_begin(lock_of(slot), 0, Some(slot));
+            let g = l.read().unwrap_or_else(|e| e.into_inner());
+            wait_end(w);
+            g
+        }
+    }
+}
+
+/// `l` as writer; a wait is timed into `slot`.
+#[inline]
+pub fn write<T>(l: &RwLock<T>, slot: Slot) -> RwLockWriteGuard<'_, T> {
+    match l.try_write() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            let _t = scope(slot);
+            let w = wait_begin(lock_of(slot), 1, Some(slot));
+            let g = l.write().unwrap_or_else(|e| e.into_inner());
+            wait_end(w);
+            g
+        }
+    }
+}
+
+/// The event trace's lock (`crate::diag_trace::lock`) of a `lock.*` slot.
+const fn lock_of(slot: Slot) -> u8 {
+    use crate::diag_trace::lock;
+    match slot {
+        Slot::LockBuildingR | Slot::LockBuildingW => lock::BUILDING,
+        Slot::LockViewsR | Slot::LockViewsW => lock::VIEWS,
+        Slot::LockXmemPhysical => lock::PHYSICAL,
+        _ => lock::OTHER,
+    }
+}
+
+/// A contended lock wait being traced (see [`wait_begin`]).
+pub struct WaitTrace {
+    start: u64,
+    lock: u8,
+    role: u8,
+    slot: u16,
+    _waiting: crate::diag_trace::Waiting,
+}
+
+/// A contended wait for `lock` (a `crate::diag_trace::lock`) by a waiter of
+/// `role` begins (its `lock.*` slot, if any): noted among the lock's
+/// waiters; `None` while the trace is off. Give it to [`wait_end`] once
+/// the lock is taken.
+#[inline]
+pub fn wait_begin(lock: u8, role: u8, slot: Option<Slot>) -> Option<WaitTrace> {
+    if !trace_on() {
+        return None;
+    }
+    let start = ticks();
+    let slot = slot.map_or(u16::MAX, |s| s as u16);
+    Some(WaitTrace { start, lock, role, slot, _waiting: crate::diag_trace::waiting(lock, start) })
+}
+
+/// The wait [`wait_begin`] began ended: its record if it lasted
+/// `MACBOX_DIAG_TRACE_WAIT_US` or more.
+#[inline]
+pub fn wait_end(w: Option<WaitTrace>) {
+    let Some(w) = w else { return };
+    let len = ticks().saturating_sub(w.start);
+    drop(w._waiting);
+    if crate::diag_trace::wait_long(len) {
+        use crate::diag_trace::{Ev, Keep, Rec, record};
+        let sub = u16::from(w.lock) | u16::from(w.role) << 8;
+        record(Rec::new(w.start, Ev::Wait, sub, len, u64::from(w.slot)), Keep::Seed);
+    }
+}
+
+/// A lock hold's trace record (trace on; the caller checked): written if
+/// it lasted `MACBOX_DIAG_TRACE_HOLD_US` or more, or if `waited` (another
+/// thread had waited long at its release; writers only); else nothing.
+/// `lock` / `role` as in `crate::diag_trace::Ev::Hold`.
+#[inline]
+pub fn hold_record(start: u64, len: u64, site: Slot, lock: u8, role: u8, waited: bool, exceptions: u32) {
+    use crate::diag_trace::{Ev, HOLD_WAITED, Keep, Rec, hold_long, record};
+    if waited || hold_long(len) {
+        let b = u64::from(lock) | u64::from(role) << 8 | if waited { HOLD_WAITED << 16 } else { 0 } | u64::from(exceptions) << 32;
+        record(Rec::new(start, Ev::Hold, site as u16, len, b), Keep::Seed);
+    }
+}
+
+/// mac: bits of the locks this thread holds, for the slow bridge call lines
+/// ([`HELD`]; kept only with the timers on).
+pub mod locks {
+    pub const BUILDING_R: u8 = 1;
+    pub const BUILDING_W: u8 = 2;
+    pub const PHYSICAL: u8 = 4;
+    pub const VIEWS_W: u8 = 8;
+    pub const GUARD_W: u8 = 16;
+}
+
+thread_local! {
+    /// mac: the [`locks`] this thread holds (timers on).
+    static HELD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks lock `bit` held by this thread (timers on); the bits before, for
+/// [`unmark_held`].
+#[inline]
+pub fn mark_held(bit: u8) -> u8 {
+    HELD.try_with(|h| h.replace(h.get() | bit)).unwrap_or(0)
+}
+
+/// Restores this thread's held-lock bits to `before` ([`mark_held`]).
+#[inline]
+pub fn unmark_held(before: u8) {
+    let _ = HELD.try_with(|h| h.set(before));
+}
+
+fn held_text(bits: u8) -> String {
+    let names = [(locks::BUILDING_R, "building_r"), (locks::BUILDING_W, "building_w"), (locks::PHYSICAL, "physical"), (locks::VIEWS_W, "views_w"), (locks::GUARD_W, "guard_w")];
+    let v: Vec<&str> = names.iter().filter(|(b, _)| bits & b != 0).map(|(_, n)| *n).collect();
+    if v.is_empty() { "none".into() } else { v.join(",") }
+}
+
+/// A bridge call (or a submit worker commit) of 20 ms or more: one line
+/// with the locks this thread held through it.
+#[cold]
+fn slow_call(slot: Slot, ticks: u64) {
+    let held = HELD.try_with(|h| h.get()).unwrap_or(0);
+    tracing::info!(
+        call = NAMES[slot as usize],
+        ms = format_args!("{:.1}", ticks as f64 * ns_per_tick() / 1e6),
+        held = %held_text(held),
+        "metal slow bridge call"
+    );
+}
+
+/// A lock guard whose hold is timed (with the timers on) into `hold` and
+/// `site`, and marked in this thread's held-lock bits; a hold of 20 ms or
+/// more also gets a long-hold line (`crate::diag_gap::long_hold`). See
+/// [`read_held`], [`write_held`].
+pub struct Held<G> {
+    guard: Option<G>,
+    start: u64,
+    hold: Slot,
+    site: Slot,
+    /// Its [`locks`] bit.
+    bit: u8,
+    before: u8,
+    probe: Option<crate::diag_gap::HoldProbe>,
+}
+
+impl<G> std::ops::Deref for Held<G> {
+    type Target = G;
+    fn deref(&self) -> &G {
+        self.guard.as_ref().expect("held until dropped")
+    }
+}
+
+impl<G> std::ops::DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut G {
+        self.guard.as_mut().expect("held until dropped")
+    }
+}
+
+impl<G> Drop for Held<G> {
+    fn drop(&mut self) {
+        if self.start == 0 {
+            return;
+        }
+        let end = ticks();
+        // BUILDING's writers: a waiter that waited long, seen while held.
+        let writer = self.bit == locks::BUILDING_W;
+        let traced = state() & TRACE != 0;
+        let waited = traced && writer && crate::diag_trace::long_waiter(crate::diag_trace::lock::BUILDING, end);
+        drop(self.guard.take());
+        let t = end.saturating_sub(self.start);
+        add_ticks(self.hold, t);
+        add_ticks(self.site, t);
+        unmark_held(self.before);
+        if traced {
+            hold_record(self.start, t, self.site, crate::diag_trace::lock::BUILDING, u8::from(writer), waited, 0);
+        }
+        if let Some(probe) = &self.probe
+            && t >= ms_ticks().saturating_mul(20)
+        {
+            crate::diag_gap::long_hold(NAMES[self.hold as usize], NAMES[self.site as usize], t, 20.0, probe, String::new);
+        }
+    }
+}
+
+fn held<G>(guard: G, hold: Slot, site: Slot, bit: u8) -> Held<G> {
+    let start = now();
+    let (before, probe) = if start != 0 { (mark_held(bit), Some(crate::diag_gap::hold_probe())) } else { (0, None) };
+    Held { guard: Some(guard), start, hold, site, bit, before, probe }
+}
+
+/// [`read`], with the hold timed into `hold` and `site` and marked as `bit`.
+#[inline]
+pub fn read_held<T>(l: &RwLock<T>, wait: Slot, hold: Slot, site: Slot, bit: u8) -> Held<RwLockReadGuard<'_, T>> {
+    held(read(l, wait), hold, site, bit)
+}
+
+/// [`write`], with the hold timed into `hold` and `site` and marked as `bit`.
+#[inline]
+pub fn write_held<T>(l: &RwLock<T>, wait: Slot, hold: Slot, site: Slot, bit: u8) -> Held<RwLockWriteGuard<'_, T>> {
+    held(write(l, wait), hold, site, bit)
+}
+
+/// The counters as last read, for deltas between two reads.
+#[derive(Clone)]
+pub struct Snap {
+    total: [u64; COUNT],
+    count: [u64; COUNT],
+}
+
+impl Default for Snap {
+    fn default() -> Self {
+        Snap { total: [0; COUNT], count: [0; COUNT] }
+    }
+}
+
+/// What every slot added between two reads, and its longest call.
+pub struct Delta {
+    ticks: [u64; COUNT],
+    count: [u64; COUNT],
+    max: [u64; COUNT],
+    ns_per_tick: f64,
+}
+
+impl Delta {
+    fn take(snap: &mut Snap, window: bool) -> Delta {
+        let mut d = Delta { ticks: [0; COUNT], count: [0; COUNT], max: [0; COUNT], ns_per_tick: ns_per_tick() };
+        for (i, c) in CELLS.iter().enumerate() {
+            let total = c.total.load(Relaxed);
+            let count = c.count.load(Relaxed);
+            d.ticks[i] = total.wrapping_sub(snap.total[i]);
+            d.count[i] = count.wrapping_sub(snap.count[i]);
+            d.max[i] = if window { c.max_window.swap(0, Relaxed) } else { c.max_frame.swap(0, Relaxed) };
+            snap.total[i] = total;
+            snap.count[i] = count;
+        }
+        d
+    }
+
+    fn ms(&self, ticks: u64) -> f64 {
+        ticks as f64 * self.ns_per_tick / 1e6
+    }
+
+    /// `t.<name>=<ms>(n=<calls>,max=<ms>)` for every slot with at least
+    /// `min_ms` (space-separated; empty if none).
+    pub fn text(&self, min_ms: f64) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            let ms = self.ms(self.ticks[i]);
+            if self.count[i] == 0 || ms < min_ms {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "t.{name}={ms:.1}(n={},max={:.1})", self.count[i], self.ms(self.max[i]));
+        }
+        out
+    }
+
+    /// The event trace's per-frame totals (`crate::diag_trace::Ev::Agg`,
+    /// at the present's `tick`): calls and ticks of every lock hold, lock
+    /// wait and traced scope slot that ran in the frame.
+    pub fn trace_aggregates(&self, tick: u64) {
+        for (i, name) in NAMES.iter().enumerate() {
+            if self.count[i] != 0 && (TRACED[i] || name.starts_with("hold.") || name.starts_with("lock.")) {
+                crate::diag_trace::at(tick, crate::diag_trace::Ev::Agg, i as u16, self.count[i], self.ticks[i]);
+            }
+        }
+    }
+
+    /// Per frame of `frames`: `<name>=<ms>(n=<calls>,max=<window max ms>)`
+    /// for every slot that ran.
+    pub fn per_frame(&self, frames: f64) -> String {
+        use std::fmt::Write;
+        let f = frames.max(1.0);
+        let mut out = String::new();
+        for (i, name) in NAMES.iter().enumerate() {
+            if self.count[i] == 0 {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(
+                out,
+                "{name}={:.2}(n={:.1},max={:.1})",
+                self.ms(self.ticks[i]) / f,
+                self.count[i] as f64 / f,
+                self.ms(self.max[i])
+            );
+        }
+        out
+    }
+}
+
+/// What each slot added since `snap` (moved on), with the longest call since
+/// the last frame read; call once per presented frame.
+pub fn take_frame(snap: &mut Snap) -> Delta {
+    Delta::take(snap, false)
+}
+
+/// The same for the 5-second line (its own `snap` and longest calls).
+pub fn take_window(snap: &mut Snap) -> Delta {
+    Delta::take(snap, true)
+}
+
+/// mac: the texture upload pass's counters the long-frame line shows
+/// (`crate::metal::texture::upload_sums`, in [`upload_text`]'s order).
+pub const UPLOAD_COUNTS: usize = 23;
+
+/// mac: the long-frame line's `up=` field: what the upload counters added
+/// between two presents. Of both refreshes (the frame's full one and the
+/// mid-frame ones of newly bound textures): textures visited; `new`, host
+/// copies never uploaded before (`tracked` / `part`: every page / some
+/// pages of their memory already had a write tracker, another copy's or
+/// one over a view of the same pages, before the pass attached theirs);
+/// `lead_ms` ([`lead_text`]); `first` / `re`, textures that got upload
+/// commands for the first time / again, and the bytes detiled for them
+/// (the subresources or row bands uploaded, not the textures' sizes). Of
+/// `re`, by what the subresource was before (a texture counts under each
+/// it has): `re_mip` never looked at (a finer mip newly viewed), `re_fill`
+/// all zero or unmapped (its first bytes came after its first look),
+/// `re_dirty` uploaded before and its pages written since, `re_sum` memory
+/// with no tracker whose checksum changed. `lead`: `None` with the probes
+/// off (`MACBOX_DIAG_UPLOAD_PROBES` unset: `tracked=- part=- lead_ms=-`,
+/// nothing asked; the other counts are plain counter adds). After `full:` the full refresh
+/// alone, as the 5-second `up=` counts them: textures with work after the
+/// take, the ones that then had nothing to upload (false-dirty), untracked
+/// ones checksummed in turn, upload commands and their bytes, trackers
+/// attached and detached.
+pub fn upload_text(now: &[u64; UPLOAD_COUNTS], before: &[u64; UPLOAD_COUNTS], lead: Option<&str>) -> String {
+    let d: [u64; UPLOAD_COUNTS] = std::array::from_fn(|i| now[i].wrapping_sub(before[i]));
+    let (tracked, part, lead) = match lead {
+        Some(lead) => (d[2].to_string(), d[3].to_string(), lead),
+        None => ("-".to_string(), "-".to_string(), "lead_ms=-"),
+    };
+    format!(
+        "[visit={} new={}(tracked={tracked} part={part}) {lead} first={}({}KiB) re={}({}KiB) re_mip={}({}KiB) re_fill={}({}KiB) \
+         re_dirty={}({}KiB) re_sum={}({}KiB) full:work={} false={} untrk={} cmds={}({}KiB) track={} detach={}]",
+        d[0], d[1], d[4], d[5] >> 10, d[6], d[7] >> 10, d[8], d[9] >> 10, d[10], d[11] >> 10, d[12],
+        d[13] >> 10, d[14], d[15] >> 10, d[16], d[17], d[18], d[19], d[20] >> 10, d[21], d[22]
+    )
+}
+
+/// mac: `up=`'s `lead_ms=min/median/max(n= unk=)`: over the frame's new
+/// textures, the ms from DirectStorage's last write report covering their
+/// pages (`crate::diag_ds::written_ms_ago`) to their first look, of the
+/// `n` that have one; `unk`: the ones with none. `lead_ms=-` with no number.
+pub fn lead_text(leads: &mut [u64], unknown: u64) -> String {
+    if leads.is_empty() {
+        return if unknown == 0 { "lead_ms=-".to_string() } else { format!("lead_ms=-(n=0 unk={unknown})") };
+    }
+    leads.sort_unstable();
+    let (n, last) = (leads.len(), leads.len() - 1);
+    format!("lead_ms={}/{}/{}(n={n} unk={unknown})", leads[0], leads[last / 2], leads[last])
+}
+
+/// mac: the long-frame line's `evict=` field: candidates/evicted of the
+/// texture eviction and of the span eviction between two presents
+/// (`crate::metal::memory::evict_sums`); empty when neither ran.
+pub fn evict_text(now: &[u64; 4], before: &[u64; 4]) -> String {
+    let d: [u64; 4] = std::array::from_fn(|i| now[i].wrapping_sub(before[i]));
+    if d == [0; 4] {
+        return String::new();
+    }
+    format!("[tex={}/{} spans={}/{}]", d[0], d[1], d[2], d[3])
+}
+
+/// Tests: the timers' tests read every slot's longest call and flip the
+/// switch (the gap tracker's too); one at a time.
+#[cfg(test)]
+pub(crate) static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::TEST_SERIAL as SERIAL;
+
+    #[test]
+    fn names_are_unique_and_in_order() {
+        let mut seen = std::collections::HashSet::new();
+        assert!(NAMES.iter().all(|n| seen.insert(*n)));
+        assert_eq!(NAMES[Slot::CmpPoll as usize], "cmp.poll");
+        assert_eq!(NAMES[Slot::QExecute as usize], "q.execute");
+    }
+
+    #[test]
+    fn diag_upload_and_evict_fields_give_the_frame_deltas() {
+        let before = [10; UPLOAD_COUNTS];
+        let mut now = before;
+        let adds = [
+            3900, 3100, 12, 3, 3050, 800 << 10, 40, 5 << 10, 7, 2 << 10, 20, 2 << 10, 15, 1 << 10, 1, 100, 3200, 110, 64, 9000,
+            805 << 10, 3000, 7,
+        ];
+        for (i, add) in adds.into_iter().enumerate() {
+            now[i] += add;
+        }
+        assert_eq!(
+            upload_text(&now, &before, Some(&lead_text(&mut [900, 3, 40, 12], 5))),
+            "[visit=3900 new=3100(tracked=12 part=3) lead_ms=3/12/900(n=4 unk=5) first=3050(800KiB) re=40(5KiB) \
+             re_mip=7(2KiB) re_fill=20(2KiB) re_dirty=15(1KiB) re_sum=1(0KiB) full:work=3200 false=110 untrk=64 \
+             cmds=9000(805KiB) track=3000 detach=7]"
+        );
+        // The probes off: the three fields stay, in place, without a number.
+        assert_eq!(
+            upload_text(&now, &before, None),
+            "[visit=3900 new=3100(tracked=- part=-) lead_ms=- first=3050(800KiB) re=40(5KiB) \
+             re_mip=7(2KiB) re_fill=20(2KiB) re_dirty=15(1KiB) re_sum=1(0KiB) full:work=3200 false=110 untrk=64 \
+             cmds=9000(805KiB) track=3000 detach=7]"
+        );
+        assert_eq!(lead_text(&mut [], 0), "lead_ms=-");
+        assert_eq!(lead_text(&mut [], 7), "lead_ms=-(n=0 unk=7)");
+        assert_eq!(lead_text(&mut [8], 0), "lead_ms=8/8/8(n=1 unk=0)");
+        assert_eq!(evict_text(&[5, 4, 3, 2], &[5, 4, 3, 2]), "");
+        assert_eq!(evict_text(&[905, 260, 43, 2], &[5, 4, 3, 2]), "[tex=900/256 spans=40/0]");
+    }
+
+    #[test]
+    fn scopes_add_and_deltas_move_on() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force(true);
+        let mut frame = Snap::default();
+        let mut window = Snap::default();
+        let _ = take_frame(&mut frame);
+        let _ = take_window(&mut window);
+        {
+            let _t = scope(Slot::SwSync);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        add_ticks(Slot::SwSync, 0);
+        let d = take_frame(&mut frame);
+        let i = Slot::SwSync as usize;
+        assert_eq!(d.count[i], 2);
+        assert!(d.ms(d.ticks[i]) >= 2.5, "{}", d.ms(d.ticks[i]));
+        assert!(d.ms(d.max[i]) >= 2.5);
+        assert!(d.text(1.0).contains("t.sw.sync="), "{}", d.text(1.0));
+        // The frame read moved on; the window still holds the call.
+        let d = take_frame(&mut frame);
+        assert_eq!(d.count[i], 0);
+        assert_eq!(d.max[i], 0);
+        let w = take_window(&mut window);
+        assert_eq!(w.count[i], 2);
+        assert!(w.per_frame(1.0).contains("sw.sync="));
+    }
+
+    fn spin(us: u64) {
+        let at = Instant::now();
+        while at.elapsed() < std::time::Duration::from_micros(us) {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[test]
+    fn traced_scopes_follow_their_mode_and_the_threshold() {
+        use crate::diag_trace::{Ev, collect};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force_trace(200, 100, 500);
+        let got = collect(|| {
+            // Always: written however short.
+            drop(scope(Slot::SwSignal));
+            // By length: short, dropped; long, written (with its size).
+            drop(scope(Slot::WatchRemapped));
+            {
+                let _t = scope_with(Slot::MemWrap, 77);
+                spin(700);
+            }
+            // Not traced at all.
+            drop(scope(Slot::QWait));
+            // A window (ds.worker): short with short stages, all dropped.
+            {
+                let _w = scope(Slot::DsWorker);
+                drop(scope(Slot::DsWorkerPagesCopy));
+            }
+            // A short window with one long stage: the window and its
+            // other (short) stages are written too.
+            {
+                let _w = scope(Slot::DsWorker);
+                drop(scope(Slot::DsWorkerPagesView));
+                let _p = scope(Slot::DsWorkerPagesCopy);
+                spin(700);
+            }
+            assert!(crate::diag_trace::last_window_kept());
+        });
+        force(false);
+        let spans: Vec<(&str, u64)> =
+            got.iter().filter(|r| r.event() == Ev::Span as u16).map(|r| (NAMES[usize::from(r.sub())], r.b())).collect();
+        assert_eq!(
+            spans,
+            [("sw.signal", 0), ("mem.wrap", 77), ("ds.worker.pages.copy", 0), ("ds.worker.pages.view", 0), ("ds.worker", 0)]
+        );
+        assert!(got.iter().all(|r| r.event() == Ev::Span as u16));
+        assert!(got[1].a() as f64 * ns_per_tick() >= 600e3, "start and length in one record");
+    }
+
+    #[test]
+    fn holds_and_waits_are_written_by_length_or_when_waited_for() {
+        use crate::diag_trace::{Ev, HOLD_WAITED, collect, lock};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force_trace(200, 100, 500);
+        let l = std::sync::Arc::new(RwLock::new(0));
+        fn w(l: &RwLock<i32>) -> Held<RwLockWriteGuard<'_, i32>> {
+            write_held(l, Slot::LockBuildingW, Slot::HoldBuildingW, Slot::HoldBuildingWWrap, locks::BUILDING_W)
+        }
+        let got = collect(|| {
+            // Short: nothing. Long: a record.
+            drop(w(&l));
+            {
+                let _h = read_held(&l, Slot::LockBuildingR, Slot::HoldBuildingR, Slot::HoldBuildingRPump, locks::BUILDING_R);
+                spin(300);
+            }
+        });
+        let holds: Vec<_> = got.iter().filter(|r| r.event() == Ev::Hold as u16).collect();
+        assert_eq!(holds.len(), 1, "{got:?}");
+        assert_eq!(holds[0].sub(), Slot::HoldBuildingRPump as u16);
+        assert_eq!(holds[0].b() & 0xffff, u64::from(lock::BUILDING), "a reader");
+        // A short writer hold that another thread waited 100 µs or more for
+        // is written (flagged); the waiter's wait too, on its thread.
+        let held = w(&l);
+        let l2 = l.clone();
+        let waiter = std::thread::spawn(move || collect(|| drop(write(&l2, Slot::LockBuildingW))));
+        let at = Instant::now();
+        while !crate::diag_trace::long_waiter(lock::BUILDING, ticks()) && at.elapsed().as_secs() < 5 {
+            spin(100);
+        }
+        spin(1000);
+        let got = collect(|| drop(held));
+        let waits = waiter.join().unwrap();
+        force(false);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].b() >> 16 & 0xffff, HOLD_WAITED, "{got:?}");
+        assert_eq!(got[0].b() & 0xffff, u64::from(lock::BUILDING) | 1 << 8, "a writer");
+        assert_eq!(waits.len(), 1, "{waits:?}");
+        assert_eq!(waits[0].event(), Ev::Wait as u16);
+        assert_eq!(waits[0].sub(), u16::from(lock::BUILDING) | 1 << 8);
+        assert_eq!(waits[0].b(), Slot::LockBuildingW as u64);
+        assert!(waits[0].a() as f64 * ns_per_tick() >= 1000e3);
+    }
+
+    #[test]
+    fn frame_totals_go_to_the_trace_for_locks_and_traced_slots() {
+        use crate::diag_trace::{Ev, collect};
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force(true);
+        let mut snap = Snap::default();
+        let _ = take_frame(&mut snap);
+        add_ticks(Slot::HoldBuildingRDescMirror, 5);
+        add_ticks(Slot::HoldBuildingRDescMirror, 7);
+        add_ticks(Slot::SwSignal, 3);
+        add_ticks(Slot::QWait, 3);
+        let d = take_frame(&mut snap);
+        force(false);
+        let got = collect(|| d.trace_aggregates(42));
+        let agg: Vec<(&str, u64, u64)> = got
+            .iter()
+            .filter(|r| r.event() == Ev::Agg as u16)
+            .map(|r| (NAMES[usize::from(r.sub())], r.a(), r.b()))
+            .collect();
+        assert!(agg.contains(&("hold.building_r.desc_mirror", 2, 12)), "{agg:?}");
+        assert!(agg.contains(&("sw.signal", 1, 3)), "{agg:?}");
+        assert!(!agg.iter().any(|a| a.0 == "q.wait"), "not traced: no total");
+    }
+
+    #[test]
+    fn contended_locks_are_timed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        force(true);
+        let m = std::sync::Arc::new(Mutex::new(0));
+        let mut snap = Snap::default();
+        let _ = take_frame(&mut snap);
+        let held = m.lock().unwrap();
+        let m2 = m.clone();
+        let t = std::thread::spawn(move || {
+            *lock(&m2, Slot::LockCompletion) += 1;
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        drop(held);
+        t.join().unwrap();
+        let d = take_frame(&mut snap);
+        let i = Slot::LockCompletion as usize;
+        assert_eq!(d.count[i], 1);
+        assert!(d.ms(d.ticks[i]) >= 3.0);
+        // Free: not timed.
+        drop(lock(&m, Slot::LockCompletion));
+        assert_eq!(take_frame(&mut snap).count[i], 0);
+    }
+}

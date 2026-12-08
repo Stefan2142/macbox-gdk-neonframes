@@ -122,7 +122,7 @@ d MACBOX_VIEW_INLINE all
 d MACBOX_INPUT_LATCH 1
 
 # Convert POSIX /... path env vars to Wine Z:\... paths for gdk-run.exe.
-for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG; do
+for var in MACBOX_GAME_DIR MACBOX_CACHE_DIR MACBOX_DATA_DIR MACBOX_FIDELITYFX_DIR MACBOX_BCPACK_TABLES MACBOX_CONFIG MACBOX_PROFILE; do
     eval "val=\${$var:-}"
     if [ -n "$val" ]; then
         export "$var=$(winpath "$val")"

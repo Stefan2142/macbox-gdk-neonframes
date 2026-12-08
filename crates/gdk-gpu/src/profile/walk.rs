@@ -18,17 +18,17 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 
 /// Zeroed bytes kept after the room for a stack's copy: what one frame's
 /// unwinding may read beyond the copy at most.
-pub(super) const SLACK: usize = 2 << 20;
+pub(crate) const SLACK: usize = 2 << 20;
 
 /// A stack copied by the sampler: `got` bytes from the stack pointer, at
 /// `base + offset` (`offset` keeps the stack's 16-byte alignment, which the
 /// unwinder's vector loads need), in `room` bytes of ours that are zeroes
 /// after the copy.
-pub(super) struct Copied {
-    pub(super) base: usize,
-    pub(super) room: usize,
-    pub(super) offset: usize,
-    pub(super) got: usize,
+pub(crate) struct Copied {
+    pub(crate) base: usize,
+    pub(crate) room: usize,
+    pub(crate) offset: usize,
+    pub(crate) got: usize,
 }
 
 /// Walks the copy of the stack of a thread whose registers are `context`
@@ -38,7 +38,7 @@ pub(super) struct Copied {
 ///
 /// # Safety
 /// `copied` describes memory of ours as its doc says.
-pub(super) unsafe fn walk(
+pub(crate) unsafe fn walk(
     context: &mut CONTEXT,
     copied: &Copied,
     low: usize,

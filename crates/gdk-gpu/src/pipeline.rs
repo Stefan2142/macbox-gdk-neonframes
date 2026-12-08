@@ -1033,6 +1033,7 @@ pub(crate) extern "system" fn create_graphics(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreatePso);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1056,6 +1057,7 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreatePso);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1129,6 +1131,7 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreatePso);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -1204,6 +1207,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevReleaseOther);
     object::release_boxed::<Pipeline>(this)
 }
 

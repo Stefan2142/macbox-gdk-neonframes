@@ -47,9 +47,11 @@ use super::report::EXPOSURE_US;
 use super::report::{
     self, Header, Kind, Mark, Module, Modules, SKIPPED, Sample, ThreadView, Totals,
 };
+use super::stalls::{self, Doing, KEPT_DEPTH, KEPT_MOST, Kept, StallHeader, StallThread};
 use super::walk::{self, Copied, SLACK};
 use super::{
-    Config, EXCEPTIONS, MAX_DEPTH, ON, PLACES, QUIET_ROUNDS, ROUND, STARTS, Started, marked, place,
+    Config, EXCEPTIONS, MAX_DEPTH, ON, PLACES, QUIET_ROUNDS, ROUND, STALL_US, STALLS, STARTS,
+    Stall, Started, marked, place,
 };
 
 /// What a look at a thread needs of its handle.
@@ -202,6 +204,8 @@ enum State {
 /// A sample of this round, before it is known whether its thread ran alone.
 struct Pending {
     thread: usize,
+    /// When it was taken (microseconds since the sampler started).
+    at: u64,
     us: u64,
     state: State,
     function: u64,
@@ -271,6 +275,17 @@ pub(super) struct Sampler {
     written_at: Instant,
     write_failed: bool,
     done: bool,
+    /// mac: stall capture: the samples of the last seconds, the rounds'
+    /// starts and their longest look (microseconds since `clock`), the
+    /// sections written, when the last one was, windows dropped for want
+    /// of samples, and whether writing failed.
+    kept: VecDeque<Kept>,
+    round_marks: VecDeque<(u64, u32)>,
+    round_held_us: u32,
+    stalls_written: u64,
+    stall_at: Option<Instant>,
+    stalls_lost: u64,
+    stall_failed: bool,
 }
 
 // SAFETY: the handles and the stack copy belong to the process, not to a
@@ -424,7 +439,24 @@ impl Sampler {
             written_at: Instant::now(),
             write_failed: false,
             done: false,
+            kept: VecDeque::new(),
+            round_marks: VecDeque::new(),
+            round_held_us: 0,
+            stalls_written: 0,
+            stall_at: None,
+            stalls_lost: 0,
+            stall_failed: false,
         })
+    }
+
+    /// mac: whether stall capture is on.
+    fn capturing(&self) -> bool {
+        self.config.stall_ms > 0.0
+    }
+
+    /// mac: microseconds since `clock` of `at` (0 before it).
+    fn us_of(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.clock).as_micros() as u64
     }
 
     fn us(&self) -> u64 {
@@ -456,12 +488,22 @@ impl Sampler {
             self.presented_then = self.presented_from;
             self.list_modules();
             self.written_at = Instant::now();
+            if self.capturing() {
+                // Long frames are taken from now on.
+                STALL_US.store(
+                    (self.config.stall_ms * 1000.0) as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
         }
         if self.listed_at.is_none_or(|at| at.elapsed() >= LIST_EVERY) {
             self.list_threads();
             self.listed_at = Some(Instant::now());
         }
         self.round();
+        if self.capturing() {
+            self.stalls();
+        }
         // A thread lost as Wine loses one after a look met an exception:
         // no more looks, the report says so.
         let over = !self.lost.is_empty()
@@ -483,6 +525,8 @@ impl Sampler {
 
     /// Looks at every watched thread that is due.
     fn round(&mut self) {
+        let round_at = self.us();
+        self.round_held_us = 0;
         self.rounds += 1;
         ROUND.store(self.rounds, std::sync::atomic::Ordering::Relaxed);
         let presented = crate::queue::presented();
@@ -558,6 +602,7 @@ impl Sampler {
                 frames[0] = SKIPPED;
                 pending.push(Pending {
                     thread: i,
+                    at,
                     us,
                     state: State::Unseen,
                     function: 0,
@@ -626,6 +671,7 @@ impl Sampler {
             frames[..n].copy_from_slice(&self.frames[..n]);
             pending.push(Pending {
                 thread: i,
+                at,
                 us,
                 state,
                 function,
@@ -648,7 +694,50 @@ impl Sampler {
             self.all.add(&sample);
             self.threads[p.thread].totals.add(&sample);
         }
+        if self.capturing() {
+            self.keep(&pending, round_at);
+        }
         self.pending = pending;
+    }
+
+    /// mac: keeps this round's samples and its start for stall sections,
+    /// and lets go of those older than the time kept.
+    fn keep(&mut self, pending: &[Pending], round_at: u64) {
+        for p in pending {
+            let id = self.threads[p.thread].id;
+            let (submits, presents) = super::calls(place(id));
+            let depth = p.depth.min(KEPT_DEPTH);
+            let mut frames = [0; KEPT_DEPTH];
+            frames[..depth].copy_from_slice(&p.frames[..depth]);
+            if self.kept.len() >= KEPT_MOST {
+                self.kept.pop_front();
+            }
+            self.kept.push_back(Kept {
+                at_us: p.at,
+                us: p.us.min(u64::from(u32::MAX)) as u32,
+                thread: p.thread as u32,
+                doing: match p.state {
+                    State::Running => Doing::Running,
+                    State::Waiting => Doing::Waiting,
+                    State::Io => Doing::Io,
+                    State::Unseen => Doing::Unseen,
+                },
+                depth: depth as u8,
+                submits,
+                presents,
+                function: p.function,
+                frames,
+            });
+        }
+        self.round_marks.push_back((round_at, self.round_held_us));
+        let keep_us = (self.config.stall_keep_s * 1e6) as u64;
+        let oldest = self.us().saturating_sub(keep_us);
+        while self.kept.front().is_some_and(|k| k.at_us < oldest) {
+            self.kept.pop_front();
+        }
+        while self.round_marks.front().is_some_and(|r| r.0 < oldest) {
+            self.round_marks.pop_front();
+        }
     }
 
     /// Stops thread `i`, takes its registers and a copy of its stack, and
@@ -691,6 +780,7 @@ impl Sampler {
         self.held_ns += held;
         self.held_max_ns = self.held_max_ns.max(held);
         self.held_recent_us = 0.9 * self.held_recent_us + 0.1 * held as f64 / 1000.0;
+        self.round_held_us = self.round_held_us.max((held / 1000).min(u64::from(u32::MAX)) as u32);
         if !read {
             return None;
         }
@@ -1130,6 +1220,184 @@ impl Sampler {
         })
     }
 
+    /// mac: writes the window of long frames waiting longest, once the
+    /// samples that can count for it are in and the last section is
+    /// `MACBOX_PROFILE_STALL_GAP` back; drops windows the kept samples no
+    /// longer reach. Runs on the sampler's thread, between rounds.
+    fn stalls(&mut self) {
+        let now = Instant::now();
+        let gap = Duration::from_secs_f64(self.config.stall_gap_s);
+        if self.stall_at.is_some_and(|at| now.saturating_duration_since(at) < gap) {
+            return;
+        }
+        // A sample stands for at most MAX_GAP_US before it: later ones
+        // cannot count for the window.
+        let settle = Duration::from_micros(MAX_GAP_US + 4 * self.period_us);
+        let keep = Duration::from_secs_f64(self.config.stall_keep_s);
+        let (stall, dropped) = {
+            // Never wait for the present's thread here.
+            let mut q = match STALLS.try_lock() {
+                Ok(q) => q,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => return,
+            };
+            while q
+                .queue
+                .front()
+                .is_some_and(|s| now.saturating_duration_since(s.from) > keep)
+            {
+                q.queue.pop_front();
+                self.stalls_lost += 1;
+            }
+            match q.queue.front() {
+                Some(s) if now.saturating_duration_since(s.to) >= settle => {
+                    (q.queue.pop_front().expect("a window"), q.dropped)
+                }
+                _ => return,
+            }
+        };
+        self.write_stall(&stall, dropped);
+        self.stall_at = Some(Instant::now());
+        // The time the section took is no one's.
+        for t in &mut self.threads {
+            t.last_us = 0;
+        }
+    }
+
+    /// mac: appends the section of window `s` to the stall file.
+    fn write_stall(&mut self, s: &Stall, dropped: u64) {
+        let (from, to) = (self.us_of(s.from), self.us_of(s.to));
+        let first = self.kept.partition_point(|k| k.at_us <= from);
+        let list: Vec<Kept> = self
+            .kept
+            .range(first..)
+            .take_while(|k| k.at_us <= to + MAX_GAP_US)
+            .copied()
+            .collect();
+        if self.modules_stale()
+            && list
+                .iter()
+                .any(|k| k.doing != Doing::Unseen && self.modules.find(k.frames[0]).is_none())
+        {
+            self.list_modules();
+        }
+        let mut sampled: HashSet<u64> = HashSet::new();
+        for k in &list {
+            for &at in &k.frames[..usize::from(k.depth).min(KEPT_DEPTH)] {
+                if let Some(m) = self.modules.find(at)
+                    && m.kind == Kind::System
+                {
+                    sampled.insert(m.base);
+                }
+            }
+        }
+        for m in self.modules.iter() {
+            if sampled.contains(&m.base) && !self.exports.contains_key(&m.base) {
+                self.exports.insert(m.base, exports(m.base, m.size));
+            }
+        }
+        // The rounds in the window, and the longest time between two.
+        let (mut rounds, mut longest, mut gap_at, mut held_max) = (0, 0, 0, 0);
+        let mut previous: Option<u64> = None;
+        for &(at, held) in &self.round_marks {
+            if at >= from && at <= to {
+                rounds += 1;
+                held_max = held_max.max(u64::from(held));
+            }
+            if let Some(p) = previous
+                && at > from
+                && p < to
+                && at - p > longest
+            {
+                longest = at - p;
+                gap_at = p.saturating_sub(from);
+            }
+            previous = Some(at);
+            if at > to {
+                break;
+            }
+        }
+        self.stalls_written += 1;
+        let ended = std::time::SystemTime::now()
+            .checked_sub(Instant::now().saturating_duration_since(s.to))
+            .unwrap_or_else(std::time::SystemTime::now);
+        let header = StallHeader {
+            number: self.stalls_written,
+            from_us: from,
+            to_us: to,
+            wall: utc(ended),
+            first_frame: s.first_frame,
+            last_frame: s.last_frame,
+            frames: s.frames,
+            worst_ms: s.worst_ms,
+            worst_frame: s.worst_frame,
+            fields: s.fields.clone(),
+            submitter: s.submitter,
+            presenter: s.presenter,
+            period_ms: self.config.period_ms,
+            rounds,
+            longest_gap_us: longest,
+            gap_at_us: gap_at,
+            held_max_us: held_max,
+            kept_from_us: self.kept.front().map(|k| k.at_us),
+            dropped: dropped + self.stalls_lost,
+            quiet_ms: self.config.quiet_ms,
+            filter: self.config.threads.text().to_string(),
+            watched: self.threads.iter().filter(|t| t.ended.is_none()).count(),
+        };
+        let views: Vec<StallThread> = self
+            .threads
+            .iter()
+            .map(|t| {
+                let (submits, presents) = super::calls(place(t.id));
+                StallThread {
+                    id: t.id,
+                    name: &t.name,
+                    start: t.start,
+                    submits,
+                    presents,
+                }
+            })
+            .collect();
+        let mut text = String::new();
+        if header.number == 1 {
+            text.push_str(&format!(
+                "MacBox stall capture (MACBOX_PROFILE={}): {}\n",
+                self.config.file,
+                self.config.describe()
+            ));
+        }
+        text.push_str(&stalls::render(&header, &self.modules, &views, &list, &|at| {
+            self.name(at)
+        }));
+        let file = self.config.stall_file();
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&file)
+            .and_then(|mut f| {
+                use std::io::Write as _;
+                f.write_all(text.as_bytes())?;
+                f.flush()
+            });
+        match written {
+            Ok(()) => tracing::info!(
+                stall = header.number,
+                frame = s.worst_frame,
+                frame_ms = format_args!("{:.0}", s.worst_ms),
+                frames = s.frames,
+                samples = list.len(),
+                file = file.as_str(),
+                "profile: stall written"
+            ),
+            Err(why) if !self.stall_failed => {
+                self.stall_failed = true;
+                tracing::warn!(file = file.as_str(), %why, "profile: the stall file could not be written");
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Exception starts of thread `t` since it was first watched.
     fn starts_of(&self, t: &Watched) -> u32 {
         STARTS[place(t.id)]
@@ -1147,6 +1415,7 @@ impl Sampler {
                 t.ended.get_or_insert(STILL_ACTIVE);
             }
         }
+        STALL_US.store(0, std::sync::atomic::Ordering::Relaxed);
         self.done = true;
     }
 }
@@ -1172,6 +1441,19 @@ fn interval_us(rate: f64, risk: f64, exposure_us: f64) -> u64 {
         return 0;
     }
     (60.0 * rate * exposure_us / risk) as u64
+}
+
+/// mac: a wall time as `hh:mm:ss.mmm UTC`.
+fn utc(at: std::time::SystemTime) -> String {
+    let d = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = d.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}.{:03} UTC",
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60,
+        d.subsec_millis()
+    )
 }
 
 /// The address ranges of the wait functions' stubs.
@@ -1334,6 +1616,8 @@ mod tests {
             ON.store(false, Relaxed);
             ROUND.store(0, Relaxed);
             QUIET_ROUNDS.store(0, Relaxed);
+            STALL_US.store(0, Relaxed);
+            *STALLS.lock().unwrap_or_else(|e| e.into_inner()) = super::super::Stalls::new();
             SamplerTestGuard(guard)
         }
     }
@@ -1343,6 +1627,8 @@ mod tests {
             ON.store(false, Relaxed);
             ROUND.store(0, Relaxed);
             QUIET_ROUNDS.store(0, Relaxed);
+            STALL_US.store(0, Relaxed);
+            *STALLS.lock().unwrap_or_else(|e| e.into_inner()) = super::super::Stalls::new();
             let _ = &self.0;
         }
     }
@@ -1397,6 +1683,9 @@ mod tests {
             idle_every: 1,
             quiet_ms: 20.0,
             risk: 0.02,
+            stall_ms: 150.0,
+            stall_gap_s: 2.0,
+            stall_keep_s: 6.0,
         }
     }
 
@@ -2375,6 +2664,47 @@ mod tests {
         stop.store(true, Relaxed);
         worker.join().unwrap();
         s.write(true);
+    }
+
+    /// mac: a long frame's window gets a section in the stall file, which
+    /// names the spinning thread, its function, and the caller marked.
+    #[test]
+    fn a_long_frame_is_written_to_the_stall_file() {
+        let _test = SamplerTestGuard::enter();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("profile.txt");
+        let (id, stop, worker) = spinner();
+        let mut s =
+            Sampler::new(config(&id.to_string(), file.to_str().unwrap()), Vec::new()).unwrap();
+        run_for(&mut s, Duration::from_millis(400));
+        assert_ne!(STALL_US.load(Relaxed), 0, "capture is on once the window opens");
+        // The submit hook, as the queue's entry point calls it on the title's thread.
+        super::super::submitting();
+        let to = Instant::now();
+        super::super::stall(to - Duration::from_millis(300), to, 77, || "submit_idle_ms=290.0".into());
+        // Not before its last samples can be in.
+        run_for(&mut s, Duration::from_millis(50));
+        assert_eq!(s.stalls_written, 0);
+        run_for(&mut s, Duration::from_millis(400));
+        stop.store(true, Relaxed);
+        worker.join().unwrap();
+        assert_eq!(s.stalls_written, 1);
+        let text = std::fs::read_to_string(dir.path().join("profile.txt.stalls")).unwrap();
+        eprintln!("{text}");
+        assert!(text.starts_with("MacBox stall capture (MACBOX_PROFILE="), "{text}");
+        assert!(text.contains("==== stall 1: frame 77 took 300 ms"), "{text}");
+        assert!(text.contains("present of frame 77: submit_idle_ms=290.0"), "{text}");
+        // SAFETY: a plain query.
+        let me = unsafe { GetCurrentThreadId() };
+        assert!(text.contains(&format!("last ExecuteCommandLists caller: thread {me} (not watched)")), "{text}");
+        assert!(text.contains(&format!("\nthread {id} ")), "{text}");
+        assert!(text.contains("timeline |"), "{text}");
+        assert!(!text.contains("STOOD STILL"), "{text}");
+        // A second long frame within the gap waits for its turn.
+        let to = Instant::now();
+        super::super::stall(to - Duration::from_millis(200), to, 78, String::new);
+        run_for(&mut s, Duration::from_millis(400));
+        assert_eq!(s.stalls_written, 1);
     }
 
     /// The exports of a system DLL name its addresses.

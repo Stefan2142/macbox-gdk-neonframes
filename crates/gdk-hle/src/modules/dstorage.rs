@@ -141,7 +141,16 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    // mac: the request log (`MACBOX_DIAG_DS_REQUESTS`) names the file once,
+    // with its size and modification time as read here.
+    let diag = if gdk_gpu::diag_ds::on() {
+        let meta = file.metadata().ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+        gdk_gpu::diag_ds::file(&name, meta.as_ref().map(|m| m.len()), mtime.map(|d| d.as_secs()))
+    } else {
+        0
+    };
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, diag });
     put(out, file)
 }
 
@@ -273,6 +282,8 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    /// mac: the path's hash for the request log (0 with the log off).
+    diag: u64,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -371,7 +382,7 @@ struct Lanes {
     done: (u64, u64, std::time::Duration),
     refused: u64,
     /// BCPack bytes written and time spent on them.
-    bcpack: (u64, std::time::Duration),
+    bcpack: (u64, std::time::Duration, u64),
     /// Requests into physical pages.
     pages: u64,
     since: Option<std::time::Instant>,
@@ -438,6 +449,9 @@ struct Lane {
     /// Whether the queue submits itself half full (unless the title
     /// disabled that, [`options_on`]).
     auto_submit: bool,
+    /// mac: finished requests waiting for the status entry after them
+    /// (slow ones, or all while tracing): their report waits for it.
+    done: BTreeMap<u64, Done>,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
@@ -497,10 +511,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|&n| (1..=256).contains(&n))
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, i as u32))
                     .is_ok()
             })
             .count();
@@ -511,7 +525,7 @@ fn scheduler() -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        gdk_gpu::diag_time::lock(&self.lanes, gdk_gpu::diag_time::Slot::LockDsLanes)
     }
 
     /// Wakes up to `reads` idle workers, one per read that can start.
@@ -533,8 +547,9 @@ impl Scheduler {
     }
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs the next read of the most deserving queue. `worker` is
+/// its number (diagnostics).
+fn work(scheduler: &'static Scheduler, worker: u32) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -553,8 +568,45 @@ fn work(scheduler: &'static Scheduler) {
         }
         drop(lanes);
         let started = std::time::Instant::now();
+        // mac: the request's split (timers on): `ds.worker*` on this thread.
+        let timed = gdk_gpu::diag_time::on();
+        // mac: `MACBOX_DIAG_DS_REQUESTS`: a BCPack request's line.
+        let is_bcpack = job.request.options & BCPACK != 0;
+        let logged = is_bcpack && gdk_gpu::diag_ds::on();
+        if timed {
+            gdk_gpu::diag_time::ds_request_begin();
+        }
+        if timed || logged {
+            BCPACK_TIMING.with(|t| t.set(None));
+        }
+        let presented = if logged {
+            DS_WRITTEN.with(|w| w.set((None, None)));
+            DS_HASH_NS.with(|h| h.set(None));
+            gdk_gpu::diag_ds::present_frame()
+        } else {
+            0
+        };
         let result = execute(&job.request);
+        if logged {
+            log_request(&job.request, worker, started, presented, timed, result);
+        }
+        if timed && is_bcpack {
+            gdk_gpu::diag_ds::count_bcpack(u64::from(job.request.destination_size));
+        }
+        let done = timed.then(|| Done::new(&job));
         lanes = scheduler.lock();
+        if let Some(done) = done
+            && (done.slow() || gdk_gpu::diag_trace::on())
+            && let Some(lane) = lanes.lanes.get_mut(&job.lane)
+        {
+            // Many waiting (no status entry comes): reported without one.
+            if lane.done.len() >= 256
+                && let Some((_, oldest)) = lane.done.pop_first()
+            {
+                oldest.report(None);
+            }
+            lane.done.insert(job.seq, done);
+        }
         lanes.finish(&job, result);
         lanes.count(&job, started);
         // Any staging freed by this read is picked up immediately by this
@@ -579,6 +631,7 @@ impl Lanes {
         if job.request.options & BCPACK != 0 {
             self.bcpack.0 += u64::from(job.request.destination_size);
             self.bcpack.1 += started.elapsed();
+            self.bcpack.2 += 1;
         }
         if job.request.options & PAGE_DESTINATION != 0 {
             self.pages += 1;
@@ -595,6 +648,8 @@ impl Lanes {
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
+                bcpack_requests = self.bcpack.2,
+                bcpack_bytes = self.bcpack.0,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 page_destinations = std::mem::take(&mut self.pages),
                 waiting,
@@ -785,6 +840,7 @@ impl Lane {
             failures: BTreeMap::new(),
             closed: false,
             auto_submit: true,
+            done: BTreeMap::new(),
         }
     }
 
@@ -823,6 +879,15 @@ impl Lane {
             let first = std::mem::replace(&mut self.failures, later)
                 .into_values()
                 .next();
+            gdk_gpu::diag_time::since(gdk_gpu::diag_time::Slot::TitleWaitDs, status.since);
+            // mac: the requests before this entry: their ordering wait ends.
+            if !self.done.is_empty() {
+                let later = self.done.split_off(&seq);
+                let now = gdk_gpu::diag_time::now();
+                for done in std::mem::replace(&mut self.done, later).into_values() {
+                    done.report(Some(now.saturating_sub(done.end)));
+                }
+            }
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
@@ -848,6 +913,7 @@ fn staging_bytes(request: &Request) -> u64 {
 /// Ends a queue: what was not started is dropped, and this waits for the
 /// reads already running (they write title memory).
 fn close_lane(id: u64) {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsClose);
     let Some(scheduler) = scheduler() else {
         return;
     };
@@ -911,6 +977,8 @@ enum Command {
 struct Status {
     array: Array,
     index: u32,
+    /// mac: the diag timers' clock at EnqueueStatus (`gdk_gpu::diag_time::now`).
+    since: u64,
 }
 
 impl Drop for Status {
@@ -945,12 +1013,13 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status { array, index, since: gdk_gpu::diag_time::now() }));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
 /// submits on its own once half of it is enqueued, as the console does.
 fn queue(this: QueueRef, command: Command) {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsEnqueue);
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -984,7 +1053,9 @@ fn queue(this: QueueRef, command: Command) {
             let reads = lanes.submit(id);
             scheduler.wake(&lanes, reads);
         }
+        let t = gdk_gpu::diag_time::now();
         lanes = scheduler.wait_finished(lanes);
+        gdk_gpu::diag_time::since(gdk_gpu::diag_time::Slot::DsEnqueueFullWait, t);
     }
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
@@ -1008,6 +1079,7 @@ fn queue(this: QueueRef, command: Command) {
 }
 
 extern "system" fn submit(this: QueueRef) {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsSubmit);
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1038,8 +1110,186 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+thread_local! {
+    /// mac: the last BCPack decode's timing on this worker (timers on, or
+    /// the request log).
+    static BCPACK_TIMING: std::cell::Cell<Option<bcpack::Timing>> = const { std::cell::Cell::new(None) };
+    /// mac: the last BCPack decode's time on this worker (ns; the request log).
+    static BCPACK_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// mac: this worker's request (the request log): whether it decoded
+    /// into the destination itself, and its content hash
+    /// (`MACBOX_DIAG_DS_HASH`).
+    static DS_WRITTEN: std::cell::Cell<(Option<bool>, Option<u64>)> = const { std::cell::Cell::new((None, None)) };
+    /// mac: what this worker's request spent on its content hash (ns; the
+    /// request log's `hash_us`), `None` when it hashed nothing.
+    static DS_HASH_NS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// mac: a finished BCPack request's line in the request log
+/// (`MACBOX_DIAG_DS_REQUESTS`, `gdk_gpu::diag_ds`): it began at `started`
+/// on the worker, with frame `presented` the last one shown; `timed`: the
+/// `ds.worker*` split was taken (timers on).
+fn log_request(
+    request: &Request,
+    worker: u32,
+    started: std::time::Instant,
+    presented: u64,
+    timed: bool,
+    result: Result<(), HRESULT>,
+) {
+    let total = started.elapsed();
+    let memory = request.options & MEMORY_SOURCE != 0;
+    // The decode's own numbers, if it got that far.
+    let timing = BCPACK_TIMING.with(|t| t.get());
+    let bcpack_ns = if timing.is_some() { BCPACK_NS.with(|t| t.get()) } else { 0 };
+    let (inplace, content) = DS_WRITTEN.with(|w| w.get());
+    // The slow-request line's split: read, inflate, pages, the PHYSICAL
+    // wait, the copy and the report (`Done::report`'s parts 1, 2, 4, 5, 8, 9).
+    let stages_ns = timed.then(|| {
+        let (parts, ns) = (gdk_gpu::diag_time::ds_request_parts(), gdk_gpu::diag_time::ns_per_tick());
+        [1, 2, 4, 5, 8, 9].map(|i| (parts[i] as f64 * ns) as u64)
+    });
+    let path_hash = if memory {
+        0
+    } else {
+        // SAFETY: a file object we created; the title keeps it open.
+        unsafe { request.source.cast::<Instance<File>>().as_ref() }.map_or(0, |f| f.state.diag)
+    };
+    gdk_gpu::diag_ds::request(&gdk_gpu::diag_ds::Request {
+        path_hash,
+        memory,
+        offset: request.offset,
+        source: request.source_size,
+        intermediate: request.intermediate_size,
+        destination: request.destination_size,
+        options: request.options,
+        bc: ((request.options & BCPACK) >> 1) as u8,
+        total_ns: total.as_nanos() as u64,
+        bcpack_ns,
+        rebuild_ns: timing.map_or(0, |t| t.rebuild_ns),
+        lane_wait_ns: timing.map_or(0, |t| t.wait_ns),
+        worker,
+        hr: result.err().unwrap_or(S_OK),
+        present_start: presented,
+        pages: request.options & PAGE_DESTINATION != 0,
+        inplace,
+        lanes_ns: timing.filter(|t| !t.pipelined).map(|t| bcpack_ns.saturating_sub(t.rebuild_ns)),
+        stages_ns,
+        content,
+        hash_ns: DS_HASH_NS.with(|h| h.get()),
+    }, started);
+}
+
+/// mac: a finished request's details for the slow-request line and the
+/// event trace (timers on).
+struct Done {
+    seq: u64,
+    source: u32,
+    intermediate: u32,
+    output: u32,
+    bc: u8,
+    zlib: bool,
+    timing: Option<bcpack::Timing>,
+    /// `ds.worker*` ticks (diag_time slot order, `ds.worker` first).
+    parts: [u64; gdk_gpu::diag_time::DS_PARTS],
+    /// When it ended (ticks).
+    end: u64,
+}
+
+impl Done {
+    fn new(job: &Job) -> Done {
+        let r = &job.request;
+        let done = Done {
+            seq: job.seq,
+            source: r.source_size,
+            intermediate: r.intermediate_size,
+            output: r.destination_size,
+            bc: ((r.options & BCPACK) >> 1) as u8,
+            zlib: r.options & ZLIB != 0,
+            timing: BCPACK_TIMING.with(|t| t.take()),
+            parts: gdk_gpu::diag_time::ds_request_parts(),
+            end: gdk_gpu::diag_time::now(),
+        };
+        // The trace: only a request whose `ds.worker` window was written.
+        if gdk_gpu::diag_trace::on() && gdk_gpu::diag_trace::last_window_kept() {
+            let t = done.timing.unwrap_or_default();
+            let sub = u16::from(done.bc) | if done.zlib { 8 } else { 0 } | if t.pipelined { 16 } else { 0 } | u16::from(t.lanes) << 8;
+            gdk_gpu::diag_trace::ev(
+                gdk_gpu::diag_trace::Ev::DsRequest,
+                sub,
+                done.seq,
+                u64::from(done.source) | u64::from(done.output) << 32,
+            );
+        }
+        done
+    }
+
+    fn ms(ticks: u64) -> f64 {
+        ticks as f64 * gdk_gpu::diag_time::ns_per_tick() / 1e6
+    }
+
+    /// BCPack took 20 ms or more, or the whole request 50 ms or more.
+    fn slow(&self) -> bool {
+        Done::ms(self.parts[3]) >= 20.0 || Done::ms(self.parts[0]) >= 50.0
+    }
+
+    /// The trace's ordering-wait record, and for a slow request one line
+    /// (at most one every 100 ms): `wait` is the ticks from its end to the
+    /// status entry after it (`None`: none came while it was kept).
+    fn report(&self, wait: Option<u64>) {
+        if let Some(w) = wait
+            && gdk_gpu::diag_trace::on()
+            && gdk_gpu::diag_trace::wait_long(w)
+        {
+            gdk_gpu::diag_trace::ev(gdk_gpu::diag_trace::Ev::DsStatusWait, 0, self.seq, w);
+        }
+        if !self.slow() {
+            return;
+        }
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = gdk_gpu::diag_time::now();
+        let last = LAST.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < gdk_gpu::diag_time::ms_ticks().saturating_mul(100)
+            || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        let p = |i: usize| format!("{:.1}", Done::ms(self.parts[i]));
+        let t = self.timing.unwrap_or_default();
+        let bcpack_ms = Done::ms(self.parts[3]);
+        let rebuild_ms = t.rebuild_ns as f64 / 1e6;
+        tracing::info!(
+            seq = self.seq,
+            source_bytes = self.source,
+            intermediate_bytes = self.intermediate,
+            output_bytes = self.output,
+            bc = self.bc,
+            zlib = self.zlib,
+            lanes = t.lanes,
+            chunks = t.chunks,
+            two_thread = t.pipelined,
+            total_ms = %p(0),
+            read_ms = %p(1),
+            inflate_ms = %p(2),
+            bcpack_ms = format_args!("{bcpack_ms:.1}"),
+            rebuild_ms = format_args!("{rebuild_ms:.1}"),
+            lane_wait_ms = format_args!("{:.1}", t.wait_ns as f64 / 1e6),
+            lanes_ms = %if t.pipelined { "-".to_string() } else { format!("{:.1}", (bcpack_ms - rebuild_ms).max(0.0)) },
+            pages_ms = %p(4),
+            physical_wait_ms = %p(5),
+            gpu_wait_ms = %p(6),
+            view_ms = %p(7),
+            copy_ms = %p(8),
+            report_ms = %p(9),
+            status_wait_ms = %wait.map_or("?".to_string(), |w| format!("{:.1}", Done::ms(w))),
+            "dstorage slow request"
+        );
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorker);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1095,9 +1345,38 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerBcpack);
+            // mac: timed (lanes, chunks, the two-thread path) with the timers
+            // on, or for the request log.
+            let logged = gdk_gpu::diag_ds::on();
+            if logged || gdk_gpu::diag_time::on() {
+                let at = logged.then(std::time::Instant::now);
+                let timing = bcpack::decode_timed(bc, source, out, tables).map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+                BCPACK_TIMING.with(|t| t.set(Some(timing)));
+                if let Some(at) = at {
+                    BCPACK_NS.with(|t| t.set(at.elapsed().as_nanos() as u64));
+                }
+                // mac: `MACBOX_DIAG_DS_HASH`: the decoded bytes' hash, off the
+                // BCPack timer, before the request completes (nothing else
+                // reads or writes them until then): the buffer's on the copy
+                // path, the destination's own for a decode in place.
+                drop(_t);
+                if logged && gdk_gpu::diag_ds::hash_on() {
+                    // Timed apart (`ds.worker.hash`, the log's `hash_us`):
+                    // the hashing alone.
+                    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerHash);
+                    let at = std::time::Instant::now();
+                    let hash = gdk_gpu::diag_ds::content_hash(out);
+                    DS_HASH_NS.with(|h| h.set(Some(at.elapsed().as_nanos() as u64)));
+                    DS_WRITTEN.with(|w| w.set((w.get().0, Some(hash))));
+                }
+                return Ok(out.len());
+            }
+            bcpack::decode(bc, source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1113,6 +1392,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerInflate);
     miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false)
         .map_err(|status| {
             tracing::debug!(?status, "dstorage: zlib stream");
@@ -1240,6 +1520,7 @@ static READING: AtomicU64 = AtomicU64::new(0);
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    let _t = gdk_gpu::diag_time::scope(gdk_gpu::diag_time::Slot::DsWorkerRead);
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len` bytes until completion.
         out.copy_from_slice(unsafe {
@@ -1284,7 +1565,16 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        // mac: the request log's `inplace` (here and twice below).
+        DS_WRITTEN.with(|w| w.set((Some(true), None)));
+        let filled = fill(out).map(drop);
+        // mac: when the bytes landed, for the long-frame line's `lead_ms`
+        // (page destinations: the write report's time);
+        // `MACBOX_DIAG_UPLOAD_PROBES` only.
+        if gdk_gpu::diag_ds::probes_on() {
+            gdk_gpu::diag_ds::wrote(request.destination as usize, len);
+        }
+        return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1298,13 +1588,23 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(&list(), offset, len) {
+    let window = {
+        let _t = gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::DsWorkerPages, len as u64);
+        super::xmem::page_window(&list(), offset, len)
+    };
+    if let Some(mut window) = window {
+        DS_WRITTEN.with(|w| w.set((Some(true), None)));
         return fill(window.bytes()).map(drop);
     }
+    DS_WRITTEN.with(|w| w.set((Some(false), None)));
     let mut data = Scratch::new(len);
     let n = fill(&mut data)?;
     let mut pages = list();
-    if super::xmem::write_physical(&pages, offset, &data[..n]) {
+    let written = {
+        let _t = gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::DsWorkerPages, n as u64);
+        super::xmem::write_physical(&pages, offset, &data[..n])
+    };
+    if written {
         return Ok(());
     }
     // Page number 0 is no page (numbers start at 0x10_0000): a list naming
@@ -1742,7 +2042,7 @@ mod tests {
             .get_mut(&0)
             .unwrap()
             .unsubmitted
-            .push(Command::Status(Status { array, index: 0 }));
+            .push(Command::Status(Status { array, index: 0, since: 0 }));
         read(&mut l, 1, 0, 16); // raw read on another lane: 0 staging
         l.submit(0);
         l.submit(1);
@@ -1788,7 +2088,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status { array, index, since: 0 })
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -2018,7 +2318,7 @@ mod tests {
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0, since: 0 }));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -2051,7 +2351,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status { array, index, since: 0 })
         };
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();

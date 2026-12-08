@@ -111,6 +111,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    bridge::ABI_OK.store(true, Ordering::Release);
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -202,6 +203,7 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeWrap);
         let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
@@ -221,6 +223,7 @@ impl Metal {
     }
 
     fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeNewBuffer);
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
@@ -233,6 +236,7 @@ impl Metal {
 
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeRelease);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
@@ -241,6 +245,7 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgePipeline);
         let mut a = PipelineArgs {
             kind: 0,
             dxil: dxil.as_ptr() as u64,
@@ -271,6 +276,7 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgePipeline);
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
@@ -364,6 +370,7 @@ impl Metal {
 
     /// A texture, resident until released.
     pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeTexture);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
@@ -375,6 +382,7 @@ impl Metal {
     /// (`bytes` each) over buffer `buffer` from byte `offset` (16-byte
     /// aligned).
     pub(crate) fn buffer_view(&self, buffer: Handle, offset: u64, width: u64, format: u64, bytes: u64) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeView);
         let mut a = bridge::BufferViewArgs { buffer, offset, width, format, bytes_per_texel: bytes, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::BufferView, &mut a) };
@@ -382,6 +390,7 @@ impl Metal {
     }
 
     pub(crate) fn texture_view(&self, mut desc: ViewArgs) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeView);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
@@ -443,6 +452,18 @@ struct Presenting {
     last: Option<Instant>,
     sums: [u64; 9],
     report_ns: u64,
+    /// mac: the upload pass's and the evictions' counters at the last
+    /// present, for the long-frame line's `up=` and `evict=`.
+    up: [u64; crate::diag_time::UPLOAD_COUNTS],
+    evict: [u64; 4],
+    /// mac: the diag timers as read at the last present and at the last
+    /// 5-second line (`crate::diag_time`).
+    timers_frame: crate::diag_time::Snap,
+    timers_window: crate::diag_time::Snap,
+    /// mac: the gap tracker's reader and the timers' clock at the last
+    /// present (`crate::diag_gap`).
+    gaps: crate::diag_gap::Reader,
+    last_ticks: u64,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -466,6 +487,34 @@ static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAYER_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_WINDOW_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+
+/// mac: runs `job` on the diagnostics' report thread (here if there is none),
+/// in the order sent.
+fn report_later(job: Box<dyn FnOnce() + Send>) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("macbox diag report".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            if let Err(e) = tx.send(job) {
+                (e.0)();
+            }
+        }
+        None => job(),
+    }
+}
 
 impl Metal {
     /// Whether the window's Metal layer has already been attached.
@@ -506,37 +555,125 @@ impl Metal {
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
-        let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = crate::diag_time::lock(&self.presenting, crate::diag_time::Slot::LockPresenting);
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Present, &mut args) };
+        {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::PresentBridge);
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Present, &mut args) };
+        }
+        let _report = crate::diag_time::scope(crate::diag_time::Slot::PresentReport);
         let now = Instant::now();
+        // mac: the request log's present frame (one relaxed store).
+        crate::diag_ds::presented(frame);
         let sums = frame_sums();
-        if let Some(last) = p.last.replace(now)
+        let last = p.last.replace(now);
+        // mac: the diag timers' deltas since the last present (every present,
+        // so a long frame's are its own).
+        let timers = crate::diag_time::on().then(|| crate::diag_time::take_frame(&mut p.timers_frame));
+        // mac: the upload and eviction counters' deltas, likewise.
+        let counts = queue::stats_timing_on().then(|| {
+            let (up, evict) = (texture::upload_sums(), memory::evict_sums());
+            // The frame's new textures' leads (taken at every present).
+            (up, std::mem::replace(&mut p.up, up), evict, std::mem::replace(&mut p.evict, evict), texture::take_leads())
+        });
+        // mac: the gap tracker's records since the last present, and the
+        // gaps that ended in this frame (every present, so the
+        // 5-second sums see them all).
+        let ticks = crate::diag_time::now();
+        // mac: the event trace (`MACBOX_DIAG_TRACE`): the present, and the
+        // bridge's calls of 1 ms or more since the last one, their end put on
+        // the timers' clock through the bridge's clock now.
+        if crate::diag_trace::on() && ticks != 0 {
+            use crate::diag_trace::{Ev, at, put};
+            at(ticks, Ev::Present, 0, frame, 0);
+            // The frame's totals per slot (what fell below the thresholds
+            // is calls minus records).
+            if let Some(t) = &timers {
+                t.trace_aggregates(ticks);
+            }
+            let npt = crate::diag_time::ns_per_tick();
+            for &[kind, end_ns, len_ns, darwin] in &args.slow[..(args.slow_n as usize).min(bridge::SLOW_OUT)] {
+                let back = (args.now_ns.saturating_sub(end_ns) as f64 / npt) as u64;
+                put(ticks.saturating_sub(back), 0, Ev::BridgeSlow, kind as u16, len_ns, darwin);
+            }
+        }
+        let from = p.last_ticks;
+        let gaps = (crate::diag_time::gaps_on() && from != 0)
+            .then(|| p.gaps.scan(from, ticks, crate::diag_time::ns_per_tick()));
+        p.last_ticks = ticks;
+        // mac: `MACBOX_PROFILE` stall capture: a long frame's window goes to
+        // the sampler (one atomic load without it; the fields only for a
+        // frame it takes).
+        if let Some(last) = last {
+            crate::profile::stall(last, now, frame, || {
+                let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
+                format!(
+                    "present_ms={:.1} report_ms={:.1} submit_idle_ms={:.1} upload_ms={:.1} sync_ms={:.1} reap_ms={:.1} \
+                     resolve_ms={:.1} complete_ms={:.1} guard_waits_ms={:.1} protection_ms={:.1} exceptions={} {}",
+                    args.cpu_ns as f64 / 1e6,
+                    p.report_ns as f64 / 1e6,
+                    d(0) / 1e6,
+                    d(1) / 1e6,
+                    d(2) / 1e6,
+                    d(3) / 1e6,
+                    d(4) / 1e6,
+                    d(5) / 1e6,
+                    d(6) / 1e3,
+                    d(7) / 1e3,
+                    d(8),
+                    timers.as_ref().map(|t| t.text(1.0)).unwrap_or_default()
+                )
+            });
+        }
+        if let Some(last) = last
             && now - last > LONG_FRAME
             && queue::stats_timing_on()
         {
-            let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
-            tracing::info!(
-                frame,
-                frame_ms = format_args!("{:.0}", (now - last).as_secs_f64() * 1e3),
-                present_ms = format_args!("{:.1}", args.cpu_ns as f64 / 1e6),
-                report_ms = format_args!("{:.1}", p.report_ns as f64 / 1e6),
-                submit_idle_ms = format_args!("{:.1}", d(0) / 1e6),
-                upload_ms = format_args!("{:.1}", d(1) / 1e6),
-                sync_ms = format_args!("{:.1}", d(2) / 1e6),
-                reap_ms = format_args!("{:.1}", d(3) / 1e6),
-                resolve_ms = format_args!("{:.1}", d(4) / 1e6),
-                complete_ms = format_args!("{:.1}", d(5) / 1e6),
-                guard_waits_ms = format_args!("{:.1}", d(6) / 1e3),
-                protection_ms = format_args!("{:.1}", d(7) / 1e3),
-                exceptions = d(8),
-                "metal long frame"
-            );
+            // mac: the line is made and written on the report thread: naming
+            // the gaps' threads and images asks the Wine server, and after a
+            // very long frame that (or the write) took 350-450 ms here, which
+            // read as a second long frame.
+            let ns_per_tick = crate::diag_time::ns_per_tick();
+            let d: [f64; 9] = std::array::from_fn(|i| sums[i].saturating_sub(p.sums[i]) as f64);
+            let frame_ms = (now - last).as_secs_f64() * 1e3;
+            let (present_ns, report_ns) = (args.cpu_ns, p.report_ns);
+            let timers = timers.as_ref().map(|t| t.text(1.0)).unwrap_or_default();
+            let bridge = bridge::calls_text(&args.calls, 1.0);
+            report_later(Box::new(move || {
+                let gaps = match &gaps {
+                    Some(top) => crate::diag_gap::text_shared(top, ns_per_tick),
+                    None => String::new(),
+                };
+                let (up, evict) = counts.map_or_else(Default::default, |(up, up0, evict, evict0, lead)| {
+                    (crate::diag_time::upload_text(&up, &up0, lead.as_deref()), crate::diag_time::evict_text(&evict, &evict0))
+                });
+                tracing::info!(
+                    frame,
+                    frame_ms = format_args!("{frame_ms:.0}"),
+                    present_ms = format_args!("{:.1}", present_ns as f64 / 1e6),
+                    report_ms = format_args!("{:.1}", report_ns as f64 / 1e6),
+                    submit_idle_ms = format_args!("{:.1}", d[0] / 1e6),
+                    upload_ms = format_args!("{:.1}", d[1] / 1e6),
+                    sync_ms = format_args!("{:.1}", d[2] / 1e6),
+                    reap_ms = format_args!("{:.1}", d[3] / 1e6),
+                    resolve_ms = format_args!("{:.1}", d[4] / 1e6),
+                    complete_ms = format_args!("{:.1}", d[5] / 1e6),
+                    guard_waits_ms = format_args!("{:.1}", d[6] / 1e3),
+                    protection_ms = format_args!("{:.1}", d[7] / 1e3),
+                    exceptions = d[8],
+                    timers = %timers,
+                    up = %up,
+                    evict = %evict,
+                    bridge = %bridge,
+                    gaps = %gaps,
+                    "metal long frame"
+                );
+            }));
         }
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
@@ -560,6 +697,8 @@ impl Metal {
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            // mac: the DirectStorage request log's tail (nothing when off).
+            crate::diag_ds::flush_due();
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -602,6 +741,26 @@ impl Metal {
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                if crate::diag_time::on() {
+                    // Per frame: ms(n=calls,max=the window's longest call in ms).
+                    let timers = crate::diag_time::take_window(&mut p.timers_window).per_frame(frames);
+                    let clock = crate::diag_time::clock_text();
+                    // mac: the gap tracker's sums over the window (and its
+                    // thresholds from the longer clock base).
+                    crate::diag_time::retune();
+                    let gaps = if crate::diag_time::gaps_on() {
+                        p.gaps.window_text()
+                    } else {
+                        String::new()
+                    };
+                    // mac: the view table's size (the host path's `log_views`
+                    // walks it; this does not).
+                    tracing::info!(frame, views = %crate::descriptor::views_summary(frames), "metal view table");
+                    let trace = crate::diag_trace::stats_text();
+                    // mac: the window's BCPack requests and decoded bytes.
+                    let ds = crate::diag_ds::window_text();
+                    tracing::info!(frame, frames = p.frames, clock = %clock, timers = %timers, gaps = %gaps, trace = %trace, ds = %ds, "metal diag timers");
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.fast_verify_frames = 0;

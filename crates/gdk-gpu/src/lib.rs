@@ -55,6 +55,15 @@ mod copystat;
 mod depth_touch;
 pub mod descriptor;
 pub mod device;
+// mac: stopwatch timers of the diagnostic build (`MACBOX_METAL_STATS=1`).
+pub mod diag_time;
+// mac: the gap tracker of the diagnostic build (`MACBOX_DIAG_GAPS`), with
+// the timers.
+pub mod diag_gap;
+// mac: the event trace of the diagnostic build (`MACBOX_DIAG_TRACE=<file>`).
+pub mod diag_trace;
+// mac: the DirectStorage request log (`MACBOX_DIAG_DS_REQUESTS=<file>`).
+pub mod diag_ds;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

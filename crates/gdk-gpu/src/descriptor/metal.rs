@@ -178,6 +178,14 @@ struct SlotMeta {
 /// index.
 const VIEW_CACHE_SHARDS: usize = 64;
 
+/// diag: adds the time a batch of missed views took to `METAL_MISS_NS`.
+struct MissTimer(std::time::Instant);
+impl Drop for MissTimer {
+    fn drop(&mut self) {
+        super::METAL_MISS_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 struct CachedMetalView {
     generation: u32,
     sampler: bool,
@@ -339,6 +347,7 @@ fn insert_placed_tex_cache_batch(entries: &mut Vec<(u64, CachedMetalView)>) {
 
 fn insert_view_cache_batch(entries: &mut Vec<(u32, CachedMetalView)>, forgot_before: u64) {
     if entries.is_empty() || super::views_forgot() != forgot_before {
+        super::METAL_MISS_REASONS[7].fetch_add(entries.len() as u64, Ordering::Relaxed);
         entries.clear();
         return;
     }
@@ -827,7 +836,7 @@ impl MetalHeap {
             let mut placed_insert = Vec::new();
             let mut forgot_before = 0u64;
             {
-                let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+                let _building = crate::diag_time::read_held(&crate::metal::memory::BUILDING, crate::diag_time::Slot::LockBuildingR, crate::diag_time::Slot::HoldBuildingR, crate::diag_time::Slot::HoldBuildingRDescSync, crate::diag_time::locks::BUILDING_R);
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
@@ -896,7 +905,7 @@ impl MetalHeap {
         let mut drops = Vec::new();
         let (mut k_clr, mut k_cbv, mut k_plc, mut k_vhit, mut k_phit, mut k_miss) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _building = crate::diag_time::read_held(&crate::metal::memory::BUILDING, crate::diag_time::Slot::LockBuildingR, crate::diag_time::Slot::HoldBuildingR, crate::diag_time::Slot::HoldBuildingRDescSync, crate::diag_time::locks::BUILDING_R);
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             let mut noted: Vec<(u64, u32)> = Vec::new();
             let mut stripe_live: Vec<(u32, u64, u32, u32)> = Vec::new();
@@ -1004,6 +1013,8 @@ impl MetalHeap {
                     }
                 }
                 if !batch_keys.is_empty() {
+                    let miss_started = std::time::Instant::now();
+                    let _miss_timer = MissTimer(miss_started);
                     let forgot_before = super::views_forgot();
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key, i, generation), pin) in stripe_live.iter().copied().zip(pins) {
@@ -1356,6 +1367,24 @@ impl MetalHeap {
         } else {
             None
         };
+        {
+            let reason = if cached.is_some() {
+                0
+            } else if !has_view {
+                1
+            } else if wrap_id != 0 {
+                2
+            } else if meta.missed_va != 0 {
+                3
+            } else if new_texback.is_some() {
+                4
+            } else if !(kind == 0 || (kind == super::inline::PLACED && !self.sampler)) {
+                6
+            } else {
+                5
+            };
+            super::METAL_MISS_REASONS[reason].fetch_add(1, Ordering::Relaxed);
+        }
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Relaxed);
@@ -1472,7 +1501,7 @@ impl MetalHeap {
         }
         let frame = crate::frame::current();
         let drop_item = {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+            let _building = crate::diag_time::read_held(&crate::metal::memory::BUILDING, crate::diag_time::Slot::LockBuildingR, crate::diag_time::Slot::HoldBuildingR, crate::diag_time::Slot::HoldBuildingRDescMirror, crate::diag_time::locks::BUILDING_R);
             let mut stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
             // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
             // SAFETY: the caller passes a descriptor slot in title memory.
@@ -1614,6 +1643,8 @@ pub(crate) fn forgotten() -> u64 {
 /// Caller must hold `crate::metal::memory::BUILDING.write()` so no concurrent
 /// `sync_ranges` / `mirror` can install a new reference while checking.
 pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
+    // mac: the two copies timed (a wrap with uses; two clock reads).
+    let at = crate::diag_time::now();
     let chunks: Vec<(usize, u32)> = {
         let guard = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
         let Some(list) = guard.as_ref().and_then(|u| u.get(&wrap_id)) else {
@@ -1625,6 +1656,7 @@ pub(crate) fn has_live_uses(wrap_id: u64) -> bool {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
+    crate::diag_time::since(crate::diag_time::Slot::MemEvictSpansLockedLiveUsesClone, at);
     for (heap, chunk) in chunks {
         let Some(h) = heaps.get(&heap) else {
             continue;

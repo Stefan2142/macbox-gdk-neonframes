@@ -1702,12 +1702,14 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClose);
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListReset);
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
@@ -1786,6 +1788,7 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
 }
 
 extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBind);
     if heaps.is_null() {
         return;
     }
@@ -1807,6 +1810,7 @@ extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
 }
 
 fn set_root(this: This, compute: bool, slot: u32, root: Root) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBind);
     with_state(this, |r| {
         let roots = &mut r.roots[usize::from(compute)];
         if roots.len() <= slot as usize {
@@ -1896,6 +1900,7 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
 }
 
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListTargets);
     let mut colors = Vec::with_capacity(count.min(8) as usize);
     for i in 0..count.min(8) as usize {
         let handle = if handles.is_null() {
@@ -1934,6 +1939,7 @@ impl Recording {
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -1961,6 +1967,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -2013,6 +2020,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 }
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
@@ -2035,6 +2043,7 @@ fn held_back(pipeline: This) -> bool {
 }
 
 pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2], output: [u32; 2]) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListUpscale);
     if list.is_null() || !crate::resource::is_resource(src) || !crate::resource::is_resource(dst) {
         return false;
     }
@@ -2062,6 +2071,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
 }
 
 pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpscale) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListUpscale);
     if list.is_null() || !crate::resource::is_resource(desc.color) || !crate::resource::is_resource(desc.output) {
         return false;
     }
@@ -2150,6 +2160,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDispatch);
     with(this, |r| {
         if held_back(r.pipeline as This) {
             return;
@@ -2202,6 +2213,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBarrier);
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
     let mut global_barrier = count == 0 || barriers.is_null();
@@ -2334,6 +2346,7 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
@@ -2442,6 +2455,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     let Some(record) = crate::descriptor::dsv_record(handle) else { return };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
@@ -2506,6 +2520,7 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
 }
 
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
     if len == 0 {
         return;
     }
@@ -2757,6 +2772,7 @@ impl Recording {
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListIndirect);
     super::count_draw();
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
@@ -3157,6 +3173,7 @@ extern "system" fn copy_texture_region(
     src: *const super::CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
     // SAFETY: the title passes both locations (null tolerated) and a box or null.
     let (Some(dst), Some(src), b) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { source_box.as_ref() }.copied())
     else {
@@ -3186,6 +3203,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
             if !r.copy_whole(dst, src) {
                 DROPPED[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -3198,6 +3216,7 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 }
 
 extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
     with(this, |r| {
         if !r.resolve_subresource(dst, dst_sub, src, src_sub, format) {
             DROPPED[1].fetch_add(1, Ordering::Relaxed);
@@ -3234,6 +3253,7 @@ extern "system" fn clear_unordered_float(
 }
 
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
     // SAFETY: `count` rects when non-null.

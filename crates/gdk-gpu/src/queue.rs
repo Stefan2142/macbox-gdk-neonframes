@@ -118,6 +118,10 @@ extern "system" fn execute(
     count: u32,
     lists: *const This,
 ) {
+    // mac: which thread submits, for the profiler's stall sections (one
+    // load without `MACBOX_PROFILE`).
+    crate::profile::submitting();
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecute);
     if lists.is_null() {
         return;
     }
@@ -538,6 +542,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QSignal);
     #[cfg(windows)]
     if crate::metal::on() {
         crate::metal::queue::signal(this, fence, value);
@@ -577,6 +582,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QWait);
     #[cfg(windows)]
     if crate::metal::on() {
         crate::metal::queue::wait(this, fence, value);
@@ -830,6 +836,9 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    // mac: which thread presents (see `submitting` in `execute`).
+    crate::profile::presenting();
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QPresent);
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
     // What may run before the frame is shown does.
@@ -1064,6 +1073,7 @@ extern "system" fn copy_page_mappings(
     pool_pages: u32,
     flags: u32,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::QPageMappings);
     if flags & 2 != 0 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {

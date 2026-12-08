@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::diag_time::{self as dt, Slot};
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
@@ -216,7 +217,7 @@ static HOLDING: AtomicBool = AtomicBool::new(false);
 static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    dt::lock(&STATE, Slot::LockQueueState)
 }
 
 fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
@@ -257,6 +258,7 @@ pub(crate) fn present(
     };
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
+        let _t = dt::scope(Slot::QPresentRefit);
         flush_submits();
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
@@ -266,8 +268,12 @@ pub(crate) fn present(
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending >= 2 {
-            pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+        if *pending >= 2 {
+            let t = dt::now();
+            while *pending >= 2 {
+                pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            dt::since(Slot::QPresentCapWait, t);
         }
         *pending += 1;
     }
@@ -289,7 +295,7 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
 
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
-    let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut q = dt::lock(&SUBMIT, Slot::LockSubmitQ);
     match &mut job {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
@@ -306,9 +312,10 @@ pub(crate) fn flush_submits() {
         return;
     }
     workers();
+    let _t = dt::scope(Slot::QFlush);
     let pair = Arc::new((Mutex::new(false), Condvar::new()));
     {
-        let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = dt::lock(&SUBMIT, Slot::LockSubmitQ);
         q.push_back(SubmitJob::Sync(pair.clone()));
         SUBMIT_CV.notify_one();
     }
@@ -326,7 +333,7 @@ fn complete() -> bool {
     advance_finished_tokens();
     let done = m.completed();
     let finished: Vec<Owed> = {
-        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = dt::lock(&COMPLETION, Slot::LockCompletion);
         let mut out = Vec::new();
         while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
             out.push(c.owed.pop_front().unwrap().1);
@@ -343,6 +350,7 @@ fn complete() -> bool {
 }
 
 fn pay(owed: Owed) {
+    let _t = dt::scope(Slot::QPay);
     let mut texbacks = Vec::new();
     for seg in &owed.segments {
         seg.finish_downloads();
@@ -378,7 +386,7 @@ fn pump(s: &mut State) -> u32 {
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write` before sampling `pending_token`) is guaranteed to
         // capture a token >= this batch's `seq`.
-        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _building = dt::read_held(&super::memory::BUILDING, Slot::LockBuildingR, Slot::HoldBuildingR, Slot::HoldBuildingRPump, dt::locks::BUILDING_R);
         let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
@@ -561,7 +569,10 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     if let Some(t1) = t1 {
         SYNC_HEAPS_NS.fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
-    upload_viewed();
+    {
+        let _t = dt::scope(Slot::QExecuteUpload);
+        upload_viewed();
+    }
     let mut s = state();
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
@@ -569,6 +580,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
+    let _t = dt::scope(Slot::QExecutePump);
     pump(&mut s);
 }
 
@@ -631,7 +643,22 @@ pub(crate) fn take_upload_ns() -> u64 {
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
-    let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // mac: the event trace's begin carries the wait for the lock.
+    let asked = dt::now();
+    let _guard = dt::lock(&UPLOAD_LOCK, Slot::LockUpload);
+    let tracing = crate::diag_trace::on() && asked != 0;
+    if tracing {
+        crate::diag_trace::ev(crate::diag_trace::Ev::UploadBegin, 0, dt::now().saturating_sub(asked), 0);
+    }
+    let (queued, full) = upload_viewed_locked();
+    if tracing {
+        crate::diag_trace::ev(crate::diag_trace::Ev::UploadEnd, 0, queued, u64::from(full));
+    }
+}
+
+/// [`upload_viewed`] under its lock: the staging buffers queued, and
+/// whether it was the frame's full refresh.
+fn upload_viewed_locked() -> (u64, bool) {
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -643,10 +670,10 @@ fn upload_viewed() {
         }
     };
     if !full && !super::texture::has_untried() && !crate::descriptor::metal::has_late() {
-        return;
+        return (0, full);
     }
     if super::metal().is_none() {
-        return;
+        return (0, full);
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
@@ -655,7 +682,10 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
-    staging.extend(crate::descriptor::metal::take_late(&mut uploads));
+    {
+        let _t = dt::scope(Slot::QExecuteUploadLate);
+        staging.extend(crate::descriptor::metal::take_late(&mut uploads));
+    }
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
@@ -667,9 +697,11 @@ fn upload_viewed() {
         }
     }
     if uploads.is_empty() {
-        return;
+        return (0, full);
     }
+    let queued = staging.len() as u64;
     enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    (queued, full)
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -701,6 +733,7 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
 
 /// Runs what may run now (PresentX, a fence's CPU Signal).
 pub(crate) fn run_ready() {
+    let _t = dt::scope(Slot::QRunReady);
     complete();
     let mut s = state();
     pump(&mut s);
@@ -737,7 +770,7 @@ fn workers() {
             let Some(m) = super::metal() else { return };
             loop {
                 let job = {
-                    let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut q = dt::lock(&SUBMIT, Slot::LockSubmitQ);
                     if q.is_empty() {
                         let tw = stats_timing_on().then(std::time::Instant::now);
                         while q.is_empty() {
@@ -747,6 +780,7 @@ fn workers() {
                             SUBMIT_WAIT_NS.fetch_add(tw.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         }
                     }
+                    let took = dt::now();
                     let first = q.pop_front().unwrap();
                     // `execute` enqueues its batch right after its uploads: wait
                     // for it rather than commit the uploads alone.
@@ -799,13 +833,16 @@ fn workers() {
                             owed.staging.extend(next_owed.staging);
                         }
                     }
+                    dt::since(Slot::SwTake, took);
                     job
                 };
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                        let _t = dt::scope(Slot::SwBatch);
                         if words.is_empty() {
+                            let _t = dt::scope(Slot::SwBatchEmpty);
                             let (pay_now, last) = {
-                                let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut c = dt::lock(&COMPLETION, Slot::LockCompletion);
                                 let last = c.last;
                                 let p = if can_pay_immediately(&c.owed, m.completed(), last) {
                                     Some(owed)
@@ -824,7 +861,10 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = {
+                            let _t = dt::scope(Slot::SwBatchCommit);
+                            m.submit_words(&words)
+                        };
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -842,7 +882,7 @@ fn workers() {
                         };
                         let mut owed = owed;
                         let s = {
-                            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut c = dt::lock(&COMPLETION, Slot::LockCompletion);
                             let s = match serial {
                                 Some(s) => {
                                     c.last = c.last.max(s);
@@ -858,9 +898,10 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
+                        let _t = dt::scope(Slot::SwUploads);
                         let res = m.submit(&mut stream);
                         let s = {
-                            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut c = dt::lock(&COMPLETION, Slot::LockCompletion);
                             match res {
                                 Ok(serial) => {
                                     c.last = c.last.max(serial);
@@ -874,8 +915,9 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Signal { fence, value, pending_id } => {
+                        let _t = dt::scope(Slot::SwSignal);
                         let immediate = {
-                            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut c = dt::lock(&COMPLETION, Slot::LockCompletion);
                             if can_pay_immediately(&c.owed, m.completed(), c.last) {
                                 true
                             } else {
@@ -899,10 +941,12 @@ fn workers() {
                         }
                     }
                     SubmitJob::Present { frame, size, texture, overlay } => {
+                        let _t = dt::scope(Slot::SwPresent);
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h, false);
+                        let _release = dt::scope(Slot::SwPresentRelease);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -910,6 +954,7 @@ fn workers() {
                         PRESENT_CV.notify_all();
                     }
                     SubmitJob::Sync(pair) => {
+                        let _t = dt::scope(Slot::SwSync);
                         let (lock, cv) = &*pair;
                         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                         *done = true;
@@ -930,6 +975,7 @@ fn workers() {
                             drop(c);
                             // Held work whose waits a title store may meet.
                             if let Some(mut s) = try_state() {
+                                let _t = dt::scope(Slot::CmpPoll);
                                 POLL_RUNS.fetch_add(u64::from(pump(&mut s)), Ordering::Relaxed);
                             }
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -938,10 +984,12 @@ fn workers() {
                     c.owed.front().map_or(0, |(serial, _)| *serial)
                 };
                 m.wait(next, Duration::from_millis(100));
+                let t = dt::now();
                 if complete() {
                     let mut s = state();
                     pump(&mut s);
                 }
+                dt::since(Slot::CmpWork, t);
             }
         });
     });

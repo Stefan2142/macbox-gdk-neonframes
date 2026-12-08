@@ -348,6 +348,16 @@ pub(crate) fn note_metal_sync_kinds(clr: u64, cbv: u64, plc: u64, vhit: u64, phi
     }
 }
 
+/// diag: why a view write was not served from the view caches, per reason
+/// (0 made and cacheable, 1 no view, 2 wrapped memory, 3 missed address,
+/// 4 copy-back, 5 no owner, 6 other kind, 7 cache inserts dropped by a
+/// forget), and the time spent resolving and writing missed views.
+#[cfg(windows)]
+pub(crate) static METAL_MISS_REASONS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+#[cfg(windows)]
+pub(crate) static METAL_MISS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(windows)]
 pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let f = frames.max(1.0);
@@ -362,8 +372,14 @@ pub(crate) fn take_metal_sync_stats(frames: f64) -> String {
     let changed_slots = METAL_SYNC_CHANGED_SLOTS.swap(0, Ordering::Relaxed) as f64 / f;
     let [clr, cbv, plc, vhit, phit, miss] =
         METAL_SYNC_KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+    let mr = METAL_MISS_REASONS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / f);
+    let miss_ms = METAL_MISS_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
+    let missr = format!(
+        " missr=[made={:.0} noview={:.0} wrap={:.0} va={:.0} texback={:.0} noowner={:.0} other={:.0} dropped={:.0}] miss_ms={miss_ms:.2}",
+        mr[0], mr[1], mr[2], mr[3], mr[4], mr[5], mr[6], mr[7]
+    );
     format!(
-        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}"
+        "calls={calls:.1} dirty={dirty:.1} take={take:.2}ms vq={vq:.2}ms ranges={ranges:.2}ms(chg={changed_ms:.2}ms clr={clr:.0} cbv={cbv:.0} plc={plc:.0} vhit={vhit:.0} phit={phit:.0} miss={miss:.0}) forgot={forgot:.2}ms scan={scan_slots:.0} chg={changed_slots:.0}{missr}"
     )
 }
 
@@ -1143,6 +1159,7 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     if handle == 0 {
         return;
     }
@@ -1249,7 +1266,11 @@ fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
             let began = std::time::Instant::now();
+            let t = crate::diag_time::now();
+            let w = crate::diag_time::wait_begin(crate::diag_trace::lock::VIEWS, 0, Some(crate::diag_time::Slot::LockViewsR));
             let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+            crate::diag_time::wait_end(w);
+            crate::diag_time::since(crate::diag_time::Slot::LockViewsR, t);
             meter(READ_WAITS, 1);
             meter(READ_WAITS + 1, began.elapsed().as_nanos() as u64);
             views
@@ -1265,12 +1286,145 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => {
             let began = std::time::Instant::now();
+            let t = crate::diag_time::now();
+            let w = crate::diag_time::wait_begin(crate::diag_trace::lock::VIEWS, 1, Some(crate::diag_time::Slot::LockViewsW));
             let views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            crate::diag_time::wait_end(w);
+            crate::diag_time::since(crate::diag_time::Slot::LockViewsW, t);
             meter(WRITE_WAITS, 1);
             meter(WRITE_WAITS + 1, began.elapsed().as_nanos() as u64);
             views
         }
     }
+}
+
+/// mac: a write hold of [`VIEWS`] being timed (timers on): when it began,
+/// the holder's probe, its held-lock bits before, and the table then.
+struct ViewsHold {
+    start: u64,
+    probe: crate::diag_gap::HoldProbe,
+    before: u8,
+    len: usize,
+    cap: usize,
+}
+
+/// What a finished write hold reports once the lock is let go.
+struct ViewsHoldDone {
+    hold: ViewsHold,
+    held: u64,
+    site: crate::diag_time::Slot,
+    len: usize,
+    cap: usize,
+    index: usize,
+    by_resource: usize,
+    free: usize,
+    freed: usize,
+    /// A push that grew the list: capacity before, after, its ticks.
+    grew: Option<(usize, usize, u64)>,
+    /// The event trace: another thread had waited long at the end.
+    waited: bool,
+}
+
+/// Starts timing a write hold of `views` (just taken); `None` off.
+fn views_hold_begin(views: &Views) -> Option<ViewsHold> {
+    let start = crate::diag_time::now();
+    (start != 0).then(|| ViewsHold {
+        start,
+        probe: crate::diag_gap::hold_probe(),
+        before: crate::diag_time::mark_held(crate::diag_time::locks::VIEWS_W),
+        len: views.list.len(),
+        cap: views.list.capacity(),
+    })
+}
+
+/// Ends the timed hold `hold` (still holding `views`): its time into
+/// `hold.views_w` and `site`; the rest is reported by
+/// [`ViewsHoldDone::report`] after the lock is let go.
+fn views_hold_end(
+    hold: Option<ViewsHold>,
+    views: &Views,
+    site: crate::diag_time::Slot,
+    freed: usize,
+    grew: Option<(usize, usize, u64)>,
+) -> Option<ViewsHoldDone> {
+    let hold = hold?;
+    let now = crate::diag_time::now();
+    let held = now.saturating_sub(hold.start);
+    let waited = crate::diag_trace::on() && crate::diag_trace::long_waiter(crate::diag_trace::lock::VIEWS, now);
+    crate::diag_time::add_ticks(crate::diag_time::Slot::HoldViewsW, held);
+    crate::diag_time::add_ticks(site, held);
+    Some(ViewsHoldDone {
+        held,
+        site,
+        len: views.list.len(),
+        cap: views.list.capacity(),
+        index: views.index.len(),
+        by_resource: views.by_resource.len(),
+        free: views.free.len(),
+        freed,
+        grew,
+        waited,
+        hold,
+    })
+}
+
+impl ViewsHoldDone {
+    /// After the lock was let go: the trace record, a line for a list that
+    /// grew, and the long-hold line for a hold of 5 ms or more.
+    fn report(self) {
+        crate::diag_time::unmark_held(self.hold.before);
+        let exceptions = self.hold.probe.exceptions_since();
+        if crate::diag_trace::on() {
+            let views = crate::diag_trace::lock::VIEWS;
+            crate::diag_time::hold_record(self.hold.start, self.held, self.site, views, 1, self.waited, exceptions);
+        }
+        let npt = crate::diag_time::ns_per_tick();
+        if let Some((from, to, ticks)) = self.grew {
+            tracing::info!(
+                from,
+                to,
+                push_ms = format_args!("{:.2}", ticks as f64 * npt / 1e6),
+                bytes = to * size_of::<(View, u32)>(),
+                "metal views list grew"
+            );
+        }
+        let site = if self.site == crate::diag_time::Slot::HoldViewsWForget { "forget" } else { "record_entry-new" };
+        crate::diag_gap::long_hold("views_w", site, self.held, 5.0, &self.hold.probe, || {
+            format!(
+                "list={}/{}->{}/{}{} index={} by_resource={} free={} freed={} (allocation count not kept)",
+                self.hold.len,
+                self.hold.cap,
+                self.len,
+                self.cap,
+                if self.cap != self.hold.cap { " (reallocated)" } else { "" },
+                self.index,
+                self.by_resource,
+                self.free,
+                self.freed
+            )
+        });
+    }
+}
+
+/// mac: the view table's size without walking it (Metal's 5-second line;
+/// `log_views` is the host path's): entries, capacity, free entries, index
+/// and per-resource sizes, and the lock waits since the last line.
+#[cfg(windows)]
+pub(crate) fn views_summary(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [read, read_ns, write, write_ns, new, ..] =
+        std::array::from_fn::<f64, 7, _>(|i| VIEWS_METER[i].swap(0, Relaxed) as f64 / frames);
+    let views = views_read();
+    format!(
+        "entries={} capacity={} free={} index={} by_resource={} new/frame={new:.1} waits/frame: shared={read:.1}({:.2} ms) alone={write:.1}({:.2} ms)",
+        views.list.len(),
+        views.list.capacity(),
+        views.free.len(),
+        views.index.len(),
+        views.by_resource.len(),
+        read_ns / 1e6,
+        write_ns / 1e6
+    )
 }
 
 /// mac: with the frame line (`frames` since the last one): the view table's
@@ -1369,6 +1523,9 @@ fn record_entry(handle: u64, view: View) {
         return;
     }
     let mut views = views_write();
+    // mac: the hold timers (`hold.views_w.*`) and the long-hold line.
+    let hold = views_hold_begin(&views);
+    let mut grew = None;
     let i = match views.index.get(&view) {
         Some(&i) => i,
         None => {
@@ -1379,7 +1536,13 @@ fn record_entry(handle: u64, view: View) {
                     i
                 }
                 None => {
+                    let (cap, t) = (views.list.capacity(), crate::diag_time::now());
                     views.list.push((view.clone(), 1));
+                    if t != 0 && views.list.capacity() != cap {
+                        let took = crate::diag_time::now().saturating_sub(t);
+                        crate::diag_time::add_ticks(crate::diag_time::Slot::HoldViewsWRecordGrow, took);
+                        grew = Some((cap, views.list.capacity(), took));
+                    }
                     views.list.len() as u32 - 1
                 }
             };
@@ -1391,9 +1554,16 @@ fn record_entry(handle: u64, view: View) {
         }
     };
     let generation = views.list[i as usize].1;
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::HoldViewsWRecordWrite);
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    }
+    let done = views_hold_end(hold, &views, crate::diag_time::Slot::HoldViewsWRecord, 0, grew);
     drop(views);
+    if let Some(done) = done {
+        done.report();
+    }
     #[cfg(windows)]
     mirror(handle);
 }
@@ -1411,9 +1581,17 @@ pub(crate) fn views_forgot() -> u64 {
 #[cfg(any(windows, test))]
 pub(crate) fn forget(resource: usize) {
     let mut freed = Vec::new();
+    let done;
     {
         let mut views = views_write();
+        // mac: the hold timers (`hold.views_w.forget`) and the long-hold line.
+        let hold = views_hold_begin(&views);
         let Some(entries) = views.by_resource.remove(&resource) else {
+            let done = views_hold_end(hold, &views, crate::diag_time::Slot::HoldViewsWForget, 0, None);
+            drop(views);
+            if let Some(done) = done {
+                done.report();
+            }
             return;
         };
         for i in entries {
@@ -1435,6 +1613,10 @@ pub(crate) fn forget(resource: usize) {
         if !freed.is_empty() {
             VIEWS_FORGOT.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
+        done = views_hold_end(hold, &views, crate::diag_time::Slot::HoldViewsWForget, freed.len(), None);
+    }
+    if let Some(done) = done {
+        done.report();
     }
     #[cfg(windows)]
     if !freed.is_empty() {
@@ -1636,6 +1818,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// `CreateConstantBufferView` with a null description. Leaving the slot
 /// untouched would keep a stale view active.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     let view = match words(desc) {
         Some([lo, hi, size, _]) => {
             let address = u64::from(lo) | u64::from(hi) << 32;
@@ -1653,6 +1836,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1664,6 +1848,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1677,6 +1862,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
     }
@@ -1688,6 +1874,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
     }
@@ -1695,6 +1882,7 @@ pub(crate) extern "system" fn create_placed_uav(
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -1702,6 +1890,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateView);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -1709,6 +1898,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCopyDescriptors);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
@@ -1803,6 +1993,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateDescHeap);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc_ptr.as_ref() }) else {
         return E_INVALIDARG;
@@ -1887,6 +2078,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevReleaseOther);
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {

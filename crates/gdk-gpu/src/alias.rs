@@ -914,6 +914,7 @@ impl MetalPhysicalHeap {
 /// # Safety
 /// The caller owns the committed reservation covering `[at, at + len)`.
 pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemDetachView);
     if at == 0 || len == 0 || !at.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }

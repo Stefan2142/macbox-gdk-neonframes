@@ -375,6 +375,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::PsoWait);
     if p.screen && wait_long(p) {
         return;
     }

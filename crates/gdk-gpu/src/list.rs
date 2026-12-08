@@ -480,6 +480,7 @@ pub(crate) extern "system" fn create_allocator(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateList);
     let allocator = Box::new(Allocator {
         object: Object::new(&ALLOCATOR_FUNCTIONS),
         kind,
@@ -497,6 +498,7 @@ pub(crate) extern "system" fn create_list(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateList);
     new_list(kind, allocator, pipeline, iid, out)
 }
 
@@ -519,6 +521,7 @@ pub(crate) extern "system" fn create_list_x(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateList);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;

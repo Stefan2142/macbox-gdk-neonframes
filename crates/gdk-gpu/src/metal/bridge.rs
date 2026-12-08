@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 19;
+pub(crate) const ABI: u64 = 21;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,35 @@ pub(crate) enum Call {
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
     ThreadQos = 18,
+    ThreadCpu = 19,
+}
+
+/// The calling thread's processor time (`thread_cpu`): user + system, ns.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadCpuArgs {
+    pub(crate) ns: u64,
+    pub(crate) ok: u64,
+}
+
+/// Set once [`Call::Init`] accepted our [`ABI`]: only then may entries the
+/// library may lack (an older library has fewer, and Wine does not check
+/// the index) be called from anywhere.
+pub(crate) static ABI_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac: the calling thread's processor time so far (ns, user + system),
+/// through the library; `None` before the Metal backend started (or
+/// without it). Never loads anything: no loader call, no lock.
+#[inline]
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    if !ABI_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let bridge = SHARED.get()?;
+    let mut a = ThreadCpuArgs::default();
+    // SAFETY: the entry's struct; the library's ABI was checked at init.
+    let status = unsafe { bridge.call(Call::ThreadCpu, &mut a) };
+    (status == 0 && a.ok != 0).then_some(a.ns)
 }
 
 /// Request to set the calling Darwin thread's QoS class and optional Mach
@@ -152,6 +181,58 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// The library's clock (ns) when it filled the call timers (0: off).
+    pub(crate) now_ns: u64,
+    /// mac: per call kind ([`CALL_NAMES`]) since the last present: count,
+    /// total ns, longest ns (`MACBOX_METAL_STATS`).
+    pub(crate) calls: [[u64; 3]; CALL_KINDS],
+    /// Calls of 1 ms or more since the last present: how many are in
+    /// `slow`, and how many more were not handed out.
+    pub(crate) slow_n: u64,
+    pub(crate) slow_lost: u64,
+    /// Kind, end (library ns), length (ns), Darwin thread id.
+    pub(crate) slow: [[u64; 4]; SLOW_OUT],
+}
+
+/// mac: the library's timed call kinds, in its `BT_*` order.
+pub(crate) const CALL_NAMES: [&str; CALL_KINDS] = [
+    "res_commit_main",
+    "res_commit_wraps",
+    "res_add",
+    "res_remove",
+    "wrap",
+    "wrap_retry",
+    "new_buffer",
+    "new_texture",
+    "new_heap",
+    "cb_commit",
+    "event_wait",
+    "compiler_wait",
+    "next_drawable",
+    "mfx_encode",
+    "archive_add",
+    "archive_save",
+];
+pub(crate) const CALL_KINDS: usize = 16;
+/// Slow calls handed out per present at most (`BT_SLOW_OUT`).
+pub(crate) const SLOW_OUT: usize = 16;
+
+/// mac: `b.<name>=<ms>(n=<calls>,max=<ms>)` for each call kind with at
+/// least `min_ms` in `calls` (space-separated; empty if none).
+pub(crate) fn calls_text(calls: &[[u64; 3]; CALL_KINDS], min_ms: f64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (name, [n, ns, max]) in CALL_NAMES.iter().zip(calls) {
+        let ms = *ns as f64 / 1e6;
+        if *n == 0 || ms < min_ms {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let _ = write!(out, "b.{name}={ms:.1}(n={n},max={:.1})", *max as f64 / 1e6);
+    }
+    out
 }
 
 #[repr(C)]

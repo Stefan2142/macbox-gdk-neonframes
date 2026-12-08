@@ -62,6 +62,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -69,8 +70,96 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
+// Call timers (`MACBOX_METAL_STATS`): count, total and longest of each kind
+// of slow Metal call, per 5 s window (the "calls/5s" line) and per frame
+// (handed to the caller by `present`, for its long-frame line), plus a ring
+// of the calls of 1 ms or more (also handed out by `present`). Off: one
+// load of a static per call. The order is the caller's (gdk-gpu
+// metal/bridge.rs `CALL_NAMES`).
+enum {
+    BT_RES_COMMIT_MAIN, BT_RES_COMMIT_WRAPS, BT_RES_ADD, BT_RES_REMOVE,
+    BT_WRAP, BT_WRAP_RETRY, BT_NEW_BUFFER, BT_NEW_TEXTURE, BT_NEW_HEAP,
+    BT_CB_COMMIT, BT_EVENT_WAIT, BT_COMPILER_WAIT, BT_NEXT_DRAWABLE,
+    BT_MFX_ENCODE, BT_ARCHIVE_ADD, BT_ARCHIVE_SAVE, BT_COUNT
+};
+static const char *const bt_names[BT_COUNT] = {
+    "res_commit_main", "res_commit_wraps", "res_add", "res_remove",
+    "wrap", "wrap_retry", "new_buffer", "new_texture", "new_heap",
+    "cb_commit", "event_wait", "compiler_wait", "next_drawable",
+    "mfx_encode", "archive_add", "archive_save",
+};
+struct btimer { _Atomic u64 n, ns, max, fn, fns, fmax; };
+static struct btimer btimers[BT_COUNT];
+#define BT_SLOW_RING 64
+#define BT_SLOW_OUT 16
+// A slow call: sequence (index + 1, written last), kind, end (ns), length
+// (ns), the Darwin thread id.
+static _Atomic u64 bt_slow[BT_SLOW_RING][5];
+static _Atomic u64 bt_slow_head;
+static int bt_on = -1;
+static mach_timebase_info_data_t bt_base;
+
+static inline u64 bt_begin(void)
+{
+    if (bt_on < 0) {
+        const char *v = getenv("MACBOX_METAL_STATS");
+        mach_timebase_info(&bt_base);
+        bt_on = (v && v[0] && atoi(v) != 0) ? 1 : 0;
+    }
+    return bt_on ? mach_absolute_time() : 0;
+}
+
+static inline void bt_max(_Atomic u64 *m, u64 v)
+{
+    u64 prev = atomic_load_explicit(m, memory_order_relaxed);
+    while (v > prev && !atomic_compare_exchange_weak_explicit(m, &prev, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static inline void bt_end(int k, u64 t0)
+{
+    if (!t0) return;
+    u64 t1 = mach_absolute_time();
+    u64 ns = (t1 - t0) * bt_base.numer / bt_base.denom;
+    struct btimer *b = &btimers[k];
+    atomic_fetch_add_explicit(&b->n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->ns, ns, memory_order_relaxed);
+    bt_max(&b->max, ns);
+    atomic_fetch_add_explicit(&b->fn, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->fns, ns, memory_order_relaxed);
+    bt_max(&b->fmax, ns);
+    if (ns >= 1000000ull) {
+        u64 idx = atomic_fetch_add_explicit(&bt_slow_head, 1, memory_order_relaxed);
+        _Atomic u64 *e = bt_slow[idx % BT_SLOW_RING];
+        u64 tid = 0;
+        pthread_threadid_np(NULL, &tid);
+        atomic_store_explicit(&e[0], 0, memory_order_relaxed);
+        atomic_store_explicit(&e[1], (u64)k, memory_order_relaxed);
+        atomic_store_explicit(&e[2], t1 * bt_base.numer / bt_base.denom, memory_order_relaxed);
+        atomic_store_explicit(&e[3], ns, memory_order_relaxed);
+        atomic_store_explicit(&e[4], tid, memory_order_relaxed);
+        atomic_store_explicit(&e[0], idx + 1, memory_order_release);
+    }
+}
+
+// The 5 s line of the call timers: `name=n/total_ms/max_ms` for each kind
+// that ran; resets the window.
+static void bt_report(double seconds)
+{
+    if (bt_on <= 0) return;
+    char line[2048];
+    int at = snprintf(line, sizeof(line), "macbox_metal: calls/5s (%.1fs):", seconds);
+    for (int k = 0; k < BT_COUNT && at > 0 && at < (int)sizeof(line); k++) {
+        u64 n = atomic_exchange(&btimers[k].n, 0);
+        u64 ns = atomic_exchange(&btimers[k].ns, 0);
+        u64 mx = atomic_exchange(&btimers[k].max, 0);
+        if (!n) continue;
+        at += snprintf(line + at, sizeof(line) - at, " %s=%llu/%.2f/%.2f", bt_names[k], n, ns * 1e-6, mx * 1e-6);
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 19
+#define ABI 21
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -100,13 +189,17 @@ static int commit_residency_locked(u64 removed_min)
 {
     int n = 0;
     if (residency_added || (removed_min && residency_removed >= removed_min)) {
+        u64 bt = bt_begin();
         [residency commit];
+        bt_end(BT_RES_COMMIT_MAIN, bt);
         residency_added = 0;
         residency_removed = 0;
         n++;
     }
     if (churn_added || (removed_min && churn_removed >= removed_min)) {
+        u64 bt = bt_begin();
         [residency_churn commit];
+        bt_end(BT_RES_COMMIT_WRAPS, bt);
         churn_added = 0;
         churn_removed = 0;
         n++;
@@ -115,6 +208,7 @@ static int commit_residency_locked(u64 removed_min)
 }
 static void leave_residency(id<MTLAllocation> allocation)
 {
+    u64 bt = bt_begin();
     os_unfair_lock_lock(&residency_lock);
     if (objc_getAssociatedObject(allocation, &churn_key)) {
         [residency_churn removeAllocation:allocation];
@@ -124,6 +218,7 @@ static void leave_residency(id<MTLAllocation> allocation)
         residency_removed++;
     }
     os_unfair_lock_unlock(&residency_lock);
+    bt_end(BT_RES_REMOVE, bt);
 }
 static NSString *const WRAP_LABEL = @"wrap";
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
@@ -319,7 +414,10 @@ static void save_archive_kind_on_queue(int kind)
     }
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
+    u64 bt = bt_begin();
+    BOOL saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    bt_end(BT_ARCHIVE_SAVE, bt);
+    if (!saved) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
         if (is_transient_compiler_error(err)) {
@@ -613,6 +711,7 @@ static void stats_maybe_report_locked(void)
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
+    bt_report(dt_ns * 1e-9);
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
@@ -795,6 +894,7 @@ static void say_memory(const char *when)
 
 static void make_resident_in(id<MTLAllocation> allocation, int churn)
 {
+    u64 bt = bt_begin();
     os_unfair_lock_lock(&residency_lock);
     if (churn) {
         [residency_churn addAllocation:allocation];
@@ -805,6 +905,7 @@ static void make_resident_in(id<MTLAllocation> allocation, int churn)
         residency_added = 1;
     }
     os_unfair_lock_unlock(&residency_lock);
+    bt_end(BT_RES_ADD, bt);
 }
 static void make_resident(id<MTLAllocation> allocation) { make_resident_in(allocation, 0); }
 
@@ -1434,7 +1535,9 @@ static id<MTLTexture> mfx_ensure_private_tex(
     td.storageMode = MTLStorageModePrivate;
     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     td.usage = usage;
+    u64 bt_1533 = bt_begin();
     id<MTLTexture> t = [device newTextureWithDescriptor:td];
+    bt_end(BT_NEW_TEXTURE, bt_1533);
     if (!t) return nil;
     make_resident(t);
     *slot = t;
@@ -1543,11 +1646,54 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+// `calls`: per call kind (BT_*), count, total ns and longest ns since the
+// last present; `slow`: up to BT_SLOW_OUT calls of 1 ms or more since then
+// (kind, end ns, length ns, Darwin thread id; `slow_n` of them, `slow_lost`
+// more not handed out); `now_ns`: this library's clock at the hand-out.
+struct present_args {
+    u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
+    u64 now_ns;
+    u64 calls[BT_COUNT][3];
+    u64 slow_n, slow_lost;
+    u64 slow[BT_SLOW_OUT][4];
+};
+static u64 bt_slow_read;
+// Fills `a`'s call timers (one caller at a time: the presenting thread).
+static void bt_hand_out(struct present_args *a)
+{
+    for (int k = 0; k < BT_COUNT; k++) {
+        a->calls[k][0] = atomic_exchange_explicit(&btimers[k].fn, 0, memory_order_relaxed);
+        a->calls[k][1] = atomic_exchange_explicit(&btimers[k].fns, 0, memory_order_relaxed);
+        a->calls[k][2] = atomic_exchange_explicit(&btimers[k].fmax, 0, memory_order_relaxed);
+    }
+    u64 head = atomic_load_explicit(&bt_slow_head, memory_order_acquire);
+    u64 from = bt_slow_read;
+    a->slow_n = a->slow_lost = 0;
+    if (head - from > BT_SLOW_RING) {
+        a->slow_lost += head - from - BT_SLOW_RING;
+        from = head - BT_SLOW_RING;
+    }
+    for (; from < head; from++) {
+        _Atomic u64 *e = bt_slow[from % BT_SLOW_RING];
+        if (atomic_load_explicit(&e[0], memory_order_acquire) != from + 1) {
+            // Not written yet: looked at next time.
+            break;
+        }
+        if (a->slow_n == BT_SLOW_OUT) {
+            a->slow_lost++;
+            continue;
+        }
+        for (int w = 0; w < 4; w++) a->slow[a->slow_n][w] = atomic_load_explicit(&e[1 + w], memory_order_relaxed);
+        a->slow_n++;
+    }
+    bt_slow_read = from;
+    a->now_ns = bt_on > 0 ? mach_absolute_time() * bt_base.numer / bt_base.denom : 0;
+}
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
     @autoreleasepool {
+        bt_hand_out(a);
         if (!layer) return 0;
         u64 start = now_ns();
         if (a->refit) fit_layer();
@@ -1555,8 +1701,12 @@ static NTSTATUS present(void *p)
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        u64 bt_1654 = bt_begin();
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+        bt_end(BT_NEXT_DRAWABLE, bt_1654);
+        u64 bt_1655 = bt_begin();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        bt_end(BT_NEXT_DRAWABLE, bt_1655);
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
             drawable_interp = nil;
@@ -1707,7 +1857,9 @@ static NTSTATUS present(void *p)
                                 fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
+                                u64 bt_1806 = bt_begin();
                                 [fg encodeToCommandBuffer:cb_interp];
+                                bt_end(BT_MFX_ENCODE, bt_1806);
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -1781,7 +1933,9 @@ static NTSTATUS present(void *p)
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
+                                u64 bt_1880 = bt_begin();
                                 [cb_interp commit];
+                                bt_end(BT_CB_COMMIT, bt_1880);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame.
@@ -1888,7 +2042,9 @@ static NTSTATUS present(void *p)
             [commands presentDrawable:drawable];
         }
         attach_residency(commands);
+        u64 bt_1987 = bt_begin();
         [commands commit];
+        bt_end(BT_CB_COMMIT, bt_1987);
         os_unfair_lock_lock(&residency_lock);
         {
             u64 r0 = stats_enabled() ? now_ns() : 0;
@@ -1962,15 +2118,19 @@ static NTSTATUS wrap(void *p)
         // Wine's write watch can set pages read-only again on another
         // thread between the lift and the wrap, and newBufferWithBytesNoCopy
         // then refuses the range; lift again and retry.
+        u64 bt = bt_begin();
         lift_readonly(a->va, a->len);
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
+        bt_end(BT_WRAP, bt);
         for (int k = 1; !b && k <= WRAP_RETRIES; k++) {
+            u64 btr = bt_begin();
             int lifted = lift_readonly(a->va, a->len);
             b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                      deallocator:nil];
+            bt_end(BT_WRAP_RETRY, btr);
             static _Atomic u64 retry_said;
             if (atomic_fetch_add(&retry_said, 1) < 16) {
                 fprintf(stderr, "macbox_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
@@ -2499,7 +2659,9 @@ static pthread_mutex_t compiler_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
 {
     dispatch_semaphore_t sem = compiler_xpc_sem();
+    u64 bt_2602 = bt_begin();
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    bt_end(BT_COMPILER_WAIT, bt_2602);
     NSError *err = nil;
     id obj = build(&err);
     dispatch_semaphore_signal(sem);
@@ -2509,7 +2671,9 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
             fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s pipeline (%d/2)\n", kind_name, retry + 1);
             usleep((useconds_t)(100000u << retry));
             err = nil;
+            u64 bt_2612 = bt_begin();
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            bt_end(BT_COMPILER_WAIT, bt_2612);
             obj = build(&err);
             dispatch_semaphore_signal(sem);
         }
@@ -2558,7 +2722,9 @@ static NTSTATUS make_pipeline(void *p)
             if (pipeline) {
                 enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                     NSError *e = nil;
+                    u64 bt_2661 = bt_begin();
                     if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", wp, e.localizedDescription.UTF8String);
+                    bt_end(BT_ARCHIVE_ADD, bt_2661);
                 });
             }
         }
@@ -2703,7 +2869,9 @@ static NTSTATUS make_graphics(void *p)
                     if (pipeline && fragment) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
+                            u64 bt_2806 = bt_begin();
                             if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
+                            bt_end(BT_ARCHIVE_ADD, bt_2806);
                         });
                     }
                 }
@@ -3019,8 +3187,10 @@ static id<MTLBuffer> acquire_private_scratch(
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
+    u64 bt_3122 = bt_begin();
     id<MTLBuffer> next = [device newBufferWithLength:want
                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    bt_end(BT_NEW_BUFFER, bt_3122);
     if (!next) return nil;
     for (int i = 0; i < cap_slots; i++) {
         if (!ring[i] || serials[i] <= done_serial) {
@@ -3248,7 +3418,9 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     d.usage = need;
+    u64 bt_3351 = bt_begin();
     mfx_out = [device newTextureWithDescriptor:d];
+    bt_end(BT_NEW_TEXTURE, bt_3351);
     if (mfx_out) {
         make_resident(mfx_out);
         mfx_out_w = w;
@@ -3266,7 +3438,9 @@ static id<MTLTexture> ensure_mfx_exp(void)
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    u64 bt_3369 = bt_begin();
     mfx_exp = [device newTextureWithDescriptor:d];
+    bt_end(BT_NEW_TEXTURE, bt_3369);
     if (mfx_exp) make_resident(mfx_exp);
     return mfx_exp;
 }
@@ -3654,7 +3828,7 @@ static NTSTATUS submit(void *p)
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
-                [_pre_cb commit]; \
+                { u64 bt_pre = bt_begin(); [_pre_cb commit]; bt_end(BT_CB_COMMIT, bt_pre); } \
                 commands = [queue commandBufferWithUnretainedReferences]; \
                 cb_encoded = 0; \
                 sub_cb_committed = 1; \
@@ -3733,7 +3907,9 @@ static NTSTATUS submit(void *p)
             }
             if (!scratch) {
                 u64 want = (scratch_bytes + 65535) & ~65535ull;
+                u64 bt_3836 = bt_begin();
                 scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                bt_end(BT_NEW_BUFFER, bt_3836);
                 if (scratch) {
                     for (int i = 0; i < 32; i++) {
                         if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
@@ -3764,7 +3940,9 @@ static NTSTATUS submit(void *p)
             if (!tlab) {
                 u64 want = (tlab_bytes + 262143) & ~262143ull;
                 if (want < 1048576) want = 1048576;
+                u64 bt_3867 = bt_begin();
                 tlab = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                bt_end(BT_NEW_BUFFER, bt_3867);
                 if (tlab) {
                     for (int i = 0; i < 32; i++) {
                         if (!tlab_buf[i] || tlab_serial[i] <= done_serial) {
@@ -4860,7 +5038,9 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_4963 = bt_begin();
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_4963);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -4882,7 +5062,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_4985 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_4985);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
@@ -5006,7 +5188,9 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_5109 = bt_begin();
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_5109);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -5028,7 +5212,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_5131 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_5131);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -5133,7 +5319,9 @@ static NTSTATUS submit(void *p)
                             fg.depthReversed = depth_rev ? YES : NO;
                             fg.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_5236 = bt_begin();
                             [fg encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_5236);
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;
@@ -5162,7 +5350,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_5265 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_5265);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             encoded = 1;
@@ -5329,7 +5519,9 @@ static NTSTATUS submit(void *p)
                     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
                         | (dst_t.pixelFormat != fmt ? MTLTextureUsagePixelFormatView : 0);
                     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                    u64 bt_5432 = bt_begin();
                     tmp_t = [device newTextureWithDescriptor:td];
+                    bt_end(BT_NEW_TEXTURE, bt_5432);
                     if (!tmp_t) break;
                     blit_src = tmp_t;
                     if (dst_t.pixelFormat != fmt) {
@@ -5599,7 +5791,9 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         attach_residency(commands);
+        u64 bt_5702 = bt_begin();
         [commands commit];
+        bt_end(BT_CB_COMMIT, bt_5702);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -5614,7 +5808,9 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
+        u64 bt_5717 = bt_begin();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        bt_end(BT_EVENT_WAIT, bt_5717);
         a->done = event.signaledValue;
     }
     return 0;
@@ -5675,7 +5871,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+            u64 bt_5778 = bt_begin();
             t = [h newTextureWithDescriptor:d];
+            bt_end(BT_NEW_TEXTURE, bt_5778);
             if (t) break;
         }
     }
@@ -5687,7 +5885,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        u64 bt_5790 = bt_begin();
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        bt_end(BT_NEW_HEAP, bt_5790);
         if (h) {
             make_resident(h);
             if (is_rt) {
@@ -5698,7 +5898,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
                 atomic_fetch_add(&res_th_bytes, (u64)h.allocatedSize);
             }
             [pool addObject:h];
+            u64 bt_5801 = bt_begin();
             t = [h newTextureWithDescriptor:d];
+            bt_end(BT_NEW_TEXTURE, bt_5801);
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
@@ -5738,7 +5940,9 @@ static NTSTATUS make_texture(void *p)
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
+        u64 bt_5841 = bt_begin();
         if (!t) t = [device newTextureWithDescriptor:d];
+        bt_end(BT_NEW_TEXTURE, bt_5841);
         if (!t) return 0;
         if (!pooled) {
             make_resident_in(t, 1);
@@ -5857,10 +6061,14 @@ static NTSTATUS make_buffer_view(void *p)
                                                                                          width:a->width
                                                                                resourceOptions:b.resourceOptions
                                                                                          usage:usage];
+        u64 bt_5960 = bt_begin();
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        bt_end(BT_NEW_TEXTURE, bt_5960);
         if (!t && (usage & MTLTextureUsageShaderWrite)) {
             d.usage = MTLTextureUsageShaderRead;
+            u64 bt_5963 = bt_begin();
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+            bt_end(BT_NEW_TEXTURE, bt_5963);
         }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
@@ -5899,7 +6107,9 @@ static NTSTATUS make_buffer(void *p)
                 for (NSUInteger k = 0; k < count; k++) {
                     id<MTLHeap> h = buf_heaps[k];
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                        u64 bt_6002 = bt_begin();
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                        bt_end(BT_NEW_BUFFER, bt_6002);
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
                             pooled = 1;
@@ -5915,13 +6125,17 @@ static NTSTATUS make_buffer(void *p)
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     hd.size = BUF_HEAP_BYTES;
+                    u64 bt_6018 = bt_begin();
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+                    bt_end(BT_NEW_HEAP, bt_6018);
                     if (h) {
                         make_resident(h);
                         atomic_fetch_add(&res_bh_cnt, 1);
                         atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
                         [buf_heaps addObject:h];
+                        u64 bt_6024 = bt_begin();
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                        bt_end(BT_NEW_BUFFER, bt_6024);
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
                             pooled = 1;
@@ -5938,7 +6152,9 @@ static NTSTATUS make_buffer(void *p)
                 memset(b.contents, 0, a->len);
             }
         } else {
+            u64 bt_6041 = bt_begin();
             b = [device newBufferWithLength:a->len options:opts];
+            bt_end(BT_NEW_BUFFER, bt_6041);
             if (!b) return 0;
             make_resident(b);
             atomic_fetch_add(&res_sbuf_cnt, 1);
@@ -6027,6 +6243,24 @@ static NTSTATUS set_thread_qos(void *p)
     return 0;
 }
 
+/* The calling thread's processor time (user + system, ns) for the gap
+   tracker of the diagnostic build (crates/gdk-gpu/src/diag_gap.rs): Wine's
+   GetThreadTimes gives the process's times on macOS and
+   QueryThreadCycleTime is a stub. One syscall (thread_selfusage), no lock. */
+struct thread_cpu_args {
+    u64 ns;
+    u64 ok;
+};
+
+static NTSTATUS thread_cpu(void *p)
+{
+    struct thread_cpu_args *a = p;
+    u64 ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    a->ns = ns;
+    a->ok = ns != 0;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6047,6 +6281,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer,
     archive_stats,
     set_thread_qos,
+    thread_cpu,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

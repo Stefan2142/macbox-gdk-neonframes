@@ -380,6 +380,26 @@ static DIAG: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 /// `[8]` = same-frame repeat heap faults, `[9]` = total heap faults,
 /// `[10]` = streak gap==1, `[11]` = streak gap 2..=4, `[12]` = streak gap>4/first.
 static TM_DIAG: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// mac: a `take_many` step's time since `t0`: to the 5-second `tm(...)` and,
+/// with the timers on, to its slot (`watch.take_many.*`), so a long frame's
+/// line has it.
+fn tm_step(i: usize, t0: std::time::Instant) {
+    use crate::diag_time::Slot;
+    const SLOTS: [Slot; 6] = [
+        Slot::WatchTakeCollect,
+        Slot::WatchTakeSort,
+        Slot::WatchTakeRead,
+        Slot::WatchTakeAsk,
+        Slot::WatchTakeProtect,
+        Slot::WatchTakeSplit,
+    ];
+    let us = t0.elapsed().as_micros() as u64;
+    TM_DIAG[i].fetch_add(us, Ordering::Relaxed);
+    if crate::diag_time::on() {
+        crate::diag_time::add_ticks(SLOTS[i], us.saturating_mul(crate::diag_time::ms_ticks()) / 1000);
+    }
+}
 static LAST_HEAP_PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Per-caller `GUARDS` lock hold times (timed only when `MACBOX_METAL_STATS` is
 /// active): `[0]` = `(line << 1) | is_write`, `[1]` = total microseconds held.
@@ -429,6 +449,53 @@ fn fault(kind: usize) {
 thread_local! {
     /// mac: whether this thread is in the write-fault handler ([`TIMES`]).
     static IN_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// mac: whether this thread is in `title_memory_remapped` (the hold
+    /// timers' `hold.guard_w.remapped`).
+    static REMAPPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// mac: marks this thread as in `title_memory_remapped` while it lives
+/// (with the timers on; one load off).
+struct Remapping(Option<bool>);
+
+impl Remapping {
+    fn enter() -> Remapping {
+        Remapping(crate::diag_time::on().then(|| REMAPPING.with(|r| r.replace(true))))
+    }
+}
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            REMAPPING.with(|r| r.set(was));
+        }
+    }
+}
+
+/// mac: who holds the guard lock as writer, for `hold.guard_w.*`.
+#[derive(Clone, Copy)]
+#[repr(u16)]
+enum Writer {
+    Remapped = 0,
+    Fault = 1,
+    Other = 2,
+}
+
+/// mac: the hold timers' start of a guard-lock hold (0 with the timers
+/// off: one load) and, for a writer, who it is.
+fn hold_start(write: bool) -> (u64, Writer) {
+    let start = crate::diag_time::now();
+    if start == 0 || !write {
+        return (start, Writer::Other);
+    }
+    let writer = if IN_FAULT.with(|f| f.get()) {
+        Writer::Fault
+    } else if REMAPPING.with(|r| r.get()) {
+        Writer::Remapped
+    } else {
+        Writer::Other
+    };
+    (start, writer)
 }
 
 /// A protection call `f`, timed and counted ([`TIMES`]).
@@ -727,6 +794,13 @@ struct Held {
     guard: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
     hold_since: Option<std::time::Instant>,
     hold_line: u32,
+    /// mac: the hold timers (`hold.guard_w*`; 0 off).
+    hold_ticks: u64,
+    writer: Writer,
+    /// mac: this thread's held-lock bits before, and the long-hold probe
+    /// (none in the fault handler: nothing of that runs there).
+    held_before: u8,
+    probe: Option<crate::diag_gap::HoldProbe>,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
@@ -757,13 +831,19 @@ fn waited_for_guards(started: std::time::Instant) -> u64 {
 #[track_caller]
 fn guards() -> Held {
     use std::sync::atomic::Ordering::AcqRel;
-    // mac: a wait for the lock is timed ([`TIMES`]).
+    // Read before the wait: the fault handler clears IN_FAULT once it has
+    // the lock.
+    let in_fault = IN_FAULT.with(|f| f.get());
+    // mac: a wait for the lock is timed ([`TIMES`]), and with the event
+    // trace (`MACBOX_DIAG_TRACE`) recorded.
     let guard = match GUARDS.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
+            let w = crate::diag_time::wait_begin(crate::diag_trace::lock::GUARD, 0, None);
             let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            crate::diag_time::wait_end(w);
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
@@ -771,10 +851,23 @@ fn guards() -> Held {
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     let caller_line = std::panic::Location::caller().line();
+    let (hold_ticks, mut writer) = hold_start(true);
+    if hold_ticks != 0 && in_fault {
+        writer = Writer::Fault;
+    }
+    let (held_before, probe) = if hold_ticks != 0 && !matches!(writer, Writer::Fault) {
+        (crate::diag_time::mark_held(crate::diag_time::locks::GUARD_W), Some(crate::diag_gap::hold_probe()))
+    } else {
+        (0, None)
+    };
     let mut held = Held {
         guard: Some(guard),
         hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
         hold_line: caller_line,
+        hold_ticks,
+        writer,
+        held_before,
+        probe,
         #[cfg(feature = "diagnostics")]
         since: std::time::Instant::now(),
         #[cfg(feature = "diagnostics")]
@@ -798,6 +891,8 @@ struct Shared {
     guard: Option<std::sync::RwLockReadGuard<'static, Guards>>,
     hold_since: Option<std::time::Instant>,
     hold_line: u32,
+    /// mac: the hold timers (`hold.guard_r_long`; 0 off).
+    hold_ticks: u64,
 }
 
 impl Drop for Shared {
@@ -805,6 +900,17 @@ impl Drop for Shared {
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         record_guard_hold(self.hold_line, false, self.hold_since);
+        if self.hold_ticks != 0 {
+            let held = crate::diag_time::now().saturating_sub(self.hold_ticks);
+            let ms = crate::diag_time::ms_ticks();
+            if held >= ms {
+                crate::diag_time::add_ticks(crate::diag_time::Slot::HoldGuardRLong, held);
+            }
+            if crate::diag_trace::on() {
+                let guard = crate::diag_trace::lock::GUARD;
+                crate::diag_time::hold_record(self.hold_ticks, held, crate::diag_time::Slot::HoldGuardRLong, guard, 3, false, 0);
+            }
+        }
     }
 }
 
@@ -849,7 +955,9 @@ fn guards_read() -> Look {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
+            let w = crate::diag_time::wait_begin(crate::diag_trace::lock::GUARD, 3, None);
             let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            crate::diag_time::wait_end(w);
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
@@ -860,6 +968,7 @@ fn guards_read() -> Look {
         guard: Some(guard),
         hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
         hold_line: std::panic::Location::caller().line(),
+        hold_ticks: crate::diag_time::now(),
     })
 }
 
@@ -884,9 +993,40 @@ static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
 
 impl Drop for Held {
     fn drop(&mut self) {
+        // mac: the event trace: a waiter that waited long, seen while held.
+        let waited = self.hold_ticks != 0
+            && crate::diag_trace::on()
+            && crate::diag_trace::long_waiter(crate::diag_trace::lock::GUARD, crate::diag_time::now());
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         record_guard_hold(self.hold_line, true, self.hold_since);
+        if self.hold_ticks != 0 {
+            use crate::diag_time::{Slot, add_ticks, now};
+            let held = now().saturating_sub(self.hold_ticks);
+            add_ticks(Slot::HoldGuardW, held);
+            let site = match self.writer {
+                Writer::Remapped => Slot::HoldGuardWRemapped,
+                Writer::Fault => Slot::HoldGuardWFault,
+                Writer::Other => Slot::HoldGuardWOther,
+            };
+            add_ticks(site, held);
+            if crate::diag_trace::on() {
+                let guard = crate::diag_trace::lock::GUARD;
+                crate::diag_time::hold_record(self.hold_ticks, held, site, guard, self.writer as u8, waited, 0);
+            }
+            if let Some(probe) = self.probe.take() {
+                crate::diag_time::unmark_held(self.held_before);
+                if held >= crate::diag_time::ms_ticks().saturating_mul(20) {
+                    let site = match self.writer {
+                        Writer::Remapped => "title_memory_remapped",
+                        Writer::Fault => "fault",
+                        Writer::Other => "other",
+                    };
+                    let line = self.hold_line;
+                    crate::diag_gap::long_hold("guard_w", site, held, 20.0, &probe, || format!("watch.rs line {line}"));
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::sync::atomic::Ordering::Relaxed;
@@ -2179,7 +2319,7 @@ impl Tracked {
             }
         }
         if let Some(t0) = t_col {
-            TM_DIAG[0].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            tm_step(0, t0);
         }
         let t_srt = timed.then(std::time::Instant::now);
         for (req_idx, (_, _, pages, whole_opt)) in asked.iter().enumerate() {
@@ -2202,7 +2342,7 @@ impl Tracked {
             all_hot.sort_unstable();
             all_hot.dedup();
             if let Some(t0) = t_srt {
-                TM_DIAG[1].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                tm_step(1, t0);
             }
 
             // Clears sorted `taken` pages from only the trackers referencing them,
@@ -2368,7 +2508,7 @@ impl Tracked {
                     }
                 }
                 if let Some(t0) = t_rd {
-                    TM_DIAG[2].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    tm_step(2, t0);
                 }
                 if need_write.is_empty() {
                     crate::nmt_copies::add(crate::nmt_copies::C::ReadTakes, 1);
@@ -2381,7 +2521,7 @@ impl Tracked {
                     let t_ask = timed.then(std::time::Instant::now);
                     let asked_res = ask_outside(&unknown);
                     if let Some(t0) = t_ask {
-                        TM_DIAG[3].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        tm_step(3, t0);
                         TM_DIAG[6].fetch_add(unknown.len() as u64, Ordering::Relaxed);
                     }
                     (need_write, asked_res)
@@ -2481,7 +2621,7 @@ impl Tracked {
                     count_aliased(&taken);
                 }
                 if let Some(t0) = t_prt {
-                    TM_DIAG[4].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    tm_step(4, t0);
                 }
             }
         }
@@ -2500,7 +2640,7 @@ impl Tracked {
             }
         }
         if let Some(t0) = t_spl {
-            TM_DIAG[5].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            tm_step(5, t0);
         }
         out
     }
@@ -3310,6 +3450,10 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
     if addresses.is_empty() {
         return;
     }
+    // mac: when, for the long-frame line's `lead_ms` (tracked or not).
+    if crate::diag_ds::probes_on() {
+        crate::diag_ds::wrote_pages(addresses);
+    }
     let mut pages: Vec<usize> = addresses.iter().map(|&at| at / PAGE).collect();
     pages.sort_unstable();
     pages.dedup();
@@ -3342,9 +3486,16 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::WatchRemapped);
+    // mac: its guard-lock holds as writer are `hold.guard_w.remapped`.
+    let _remapping = Remapping::enter();
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     forget_opened(first, last);
     forget_faulted(first, last);
+    // mac: `lead_ms`: what DirectStorage wrote there is not what shows now.
+    if crate::diag_ds::probes_on() {
+        crate::diag_ds::pages_remapped(at, len);
+    }
     // First (before the guard lock): a texture copy-back landing there now
     // is let finish, and none pending lands after (`crate::texback`).
     crate::texback::remapped(at, len);
@@ -3492,6 +3643,10 @@ pub fn title_memory_aliased_many(items: &[(usize, Vec<usize>)]) {
     if items.is_empty() || items.iter().all(|(_, others)| others.is_empty()) {
         return;
     }
+    // mac: `lead_ms`: a page mapped where written ones show was written then.
+    if crate::diag_ds::probes_on() {
+        crate::diag_ds::pages_aliased(items.iter().map(|(at, others)| (*at, others.as_slice())));
+    }
     let mut to_protect: Vec<usize> = Vec::new();
     {
         let mut g = guards();
@@ -3554,6 +3709,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     if others.is_empty() {
         return;
     }
+    // mac: `lead_ms`, as in the batched call.
+    if crate::diag_ds::probes_on() {
+        crate::diag_ds::pages_aliased(std::iter::once((at, others)));
+    }
     let page = at / PAGE;
     let need_protect = {
         let mut g = guards();
@@ -3588,6 +3747,30 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
             open_pages_by_stripe(&to_open, true, false);
         }
     }
+}
+
+/// mac (the long-frame line's `new=(tracked= part=)`): for each range
+/// `(start, len)`, whether its pages are watched now, by any tracker over
+/// them or over pages showing the same memory: 2 all of them, 1 some, 0
+/// none. One shared hold of the guard lock; ask before attaching the
+/// ranges' own trackers. Only with `MACBOX_DIAG_UPLOAD_PROBES`
+/// (`crate::diag_ds::probes_on`).
+pub(crate) fn watched_before(ranges: &[(usize, usize)]) -> Vec<u8> {
+    let g = guards_read();
+    ranges
+        .iter()
+        .map(|&(start, len)| {
+            let (first, last) = (start / PAGE, start.saturating_add(len).div_ceil(PAGE));
+            let watched = (first..last).filter(|&page| g.is_watched(page)).count();
+            if watched == 0 {
+                0
+            } else if watched == last - first {
+                2
+            } else {
+                1
+            }
+        })
+        .collect()
 }
 
 /// Whether a page of `[at, at + len)` is shown elsewhere too, as the
@@ -3650,6 +3833,9 @@ fn install() {
         // mac: the sampler leaves a thread alone while it takes exceptions
         // (`crate::profile::excepted`; one load without `MACBOX_PROFILE`).
         crate::profile::excepted();
+        // mac: the gap tracker counts nothing in here and sums its time for
+        // the thread's gap (`crate::diag_gap`; one load while it is off).
+        let _gap = crate::diag_gap::handler();
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const WRITE: usize = 1;

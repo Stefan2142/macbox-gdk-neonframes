@@ -324,6 +324,26 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     decode_with(bc, src, dst, tables, dst.len() >= PIPELINE_BYTES)
 }
 
+/// What a [`decode_timed`] did: rANS lanes (12 or 16), chunks of
+/// [`CHUNK_BLOCKS`] blocks, whether the rebuild ran on a second thread, the
+/// time the calling thread spent rebuilding blocks, and (two threads) the
+/// time it waited for the lanes' next chunk. One thread: the lanes took
+/// about the whole time less `rebuild_ns`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    pub lanes: u8,
+    pub chunks: u32,
+    pub pipelined: bool,
+    pub rebuild_ns: u64,
+    pub wait_ns: u64,
+}
+
+/// [`decode`], timed (a clock read or two per chunk).
+pub fn decode_timed(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<Timing, Error> {
+    let mut timing = Timing::default();
+    decode_inner(bc, src, dst, tables, dst.len() >= PIPELINE_BYTES, &mut timing).map(|()| timing)
+}
+
 /// Output size from which [`decode`] rebuilds blocks on a second thread:
 /// below it the thread costs more than it saves.
 pub const PIPELINE_BYTES: usize = 256 << 10;
@@ -340,6 +360,18 @@ fn decode_with(
     tables: &Tables,
     pipelined: bool,
 ) -> Result<(), Error> {
+    decode_inner(bc, src, dst, tables, pipelined, &mut Timing::default())
+}
+
+fn decode_inner(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    pipelined: bool,
+    timing: &mut Timing,
+) -> Result<(), Error> {
+    use std::time::Instant;
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -350,10 +382,12 @@ fn decode_with(
     }
     let blocks = dst.len() / block;
     let (widths, per) = layout(bc);
+    timing.lanes = widths.len() as u8;
     let stride = widths.len() * per;
     let mut rebuild = Rebuild::new(bc, tables);
     let chunk = CHUNK_BLOCKS.min(blocks);
     if !pipelined || blocks <= chunk {
+        timing.pipelined = false;
         let mut records = vec![0u8; chunk * stride];
         let mut first = 0;
         return run_lanes(
@@ -366,12 +400,16 @@ fn decode_with(
             &mut records,
             |records, n| {
                 let out = &mut dst[first * block..(first + n) * block];
+                let at = Instant::now();
                 rebuild.run(first, &records[..n * stride], out)?;
+                timing.rebuild_ns += at.elapsed().as_nanos() as u64;
+                timing.chunks += 1;
                 first += n;
                 Ok(true)
             },
         );
     }
+    timing.pipelined = true;
     use std::sync::mpsc;
     let (full_tx, full_rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(CHUNKS_IN_FLIGHT);
     let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(CHUNKS_IN_FLIGHT + 1);
@@ -408,16 +446,22 @@ fn decode_with(
         };
         let mut first = 0;
         let mut rebuilt = Ok(());
+        let mut waited = Instant::now();
         for (records, n) in full_rx.iter() {
+            timing.wait_ns += waited.elapsed().as_nanos() as u64;
+            timing.chunks += 1;
             if rebuilt.is_ok() {
                 let out = &mut dst[first * block..(first + n) * block];
+                let at = Instant::now();
                 rebuilt = rebuild.run(first, &records[..n * stride], out);
+                timing.rebuild_ns += at.elapsed().as_nanos() as u64;
                 first += n;
             }
             if rebuilt.is_err() {
                 break;
             }
             let _ = free_tx.send(records);
+            waited = Instant::now();
         }
         drop(free_tx);
         drop(full_rx);
@@ -428,7 +472,10 @@ fn decode_with(
     })
     .or_else(|e| match e {
         Some(e) => Err(e),
-        None => decode_with(bc, src, dst, tables, false),
+        None => {
+            *timing = Timing { lanes: timing.lanes, ..Timing::default() };
+            decode_inner(bc, src, dst, tables, false, timing)
+        }
     })
 }
 

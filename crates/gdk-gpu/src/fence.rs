@@ -37,7 +37,8 @@ struct Fence {
     flags: u32,
     /// Events to set once the value reaches theirs (handles as integers),
     /// and since when.
-    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// mac: and the diag timers' clock then (`crate::diag_time::now`).
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant, u64)>>,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -85,10 +86,16 @@ extern "system" fn release(this: This) -> u32 {
 }
 extern "system" fn completed(this: This) -> u64 {
     // A title polling for a value: held work that may run now does first.
-    crate::queue::pump_held_if_free(crate::queue::Why::Fence);
+    // A scope (not a clock pair): an entry into our layer for the gap
+    // tracker too.
+    {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::FencePoll);
+        crate::queue::pump_held_if_free(crate::queue::Why::Fence);
+    }
     fence(this).value.load(Ordering::Acquire)
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::FenceSetEvent);
     crate::queue::pump_held_if_free(crate::queue::Why::Fence);
     let fence = fence(this);
     // A wait with no event blocks until the value is reached: a Signal that
@@ -112,7 +119,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize, std::time::Instant::now()));
+    waiters.push((value, event as usize, std::time::Instant::now(), crate::diag_time::now()));
     S_OK
 }
 /// The title's Signal from the CPU: what queues hold behind a Wait for it
@@ -129,9 +136,10 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event, since)| {
+    waiters.retain(|&(wanted, event, since, ticks)| {
         let reached = wanted <= value;
         if reached {
+            crate::diag_time::since(crate::diag_time::Slot::TitleWaitGpu, ticks);
             set_event(event);
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -162,7 +170,7 @@ pub(crate) fn awaited(this: This, value: u64) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .any(|&(wanted, _, _)| wanted <= value)
+        .any(|&(wanted, ..)| wanted <= value)
 }
 
 /// A fence's value.

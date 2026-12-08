@@ -242,8 +242,11 @@ pub(crate) fn evict_unused(frame: u64) {
         let th = (console_ram * 3 / 4).clamp(4 << 30, 10 << 30);
         (uh, uh / 2, th, th.saturating_add(2 << 30))
     };
+    // mac: the eviction's steps as timer slots (`reap.evict_textures.*`).
+    use crate::diag_time::{self as dt, Slot};
     let (live_b, unused_b, mut cands) = {
         let (mut lb, mut ub) = (0u64, 0u64);
+        let scan = dt::scope(Slot::ReapEvictTexturesScan);
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
             let Some(m) = map.as_ref() else { continue };
@@ -258,11 +261,13 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        drop(scan);
         let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
         if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
             return;
         }
         let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
+        let _t = dt::scope(Slot::ReapEvictTexturesCands);
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         for shard in &TEXTURES {
             let map = shard.read().unwrap_or_else(|e| e.into_inner());
@@ -286,6 +291,8 @@ pub(crate) fn evict_unused(frame: u64) {
     // Metal textures never stalls a gameplay frame; allow full drain above hard_high.
     let max_evict = if over_hard { usize::MAX } else { 256 };
     if !cands.is_empty() {
+        let n_cands = cands.len() as u64;
+        let sort = dt::scope(Slot::ReapEvictTexturesSort);
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
@@ -302,6 +309,7 @@ pub(crate) fn evict_unused(frame: u64) {
             to_evict.push(((mem >> 16) & (TEXTURE_SHARDS - 1), k, mem));
         }
         to_evict.sort_unstable_by_key(|&(s, _, _)| s);
+        drop(sort);
         let mut i = 0;
         while i < to_evict.len() {
             let s = to_evict[i].0;
@@ -309,7 +317,10 @@ pub(crate) fn evict_unused(frame: u64) {
             while j < to_evict.len() && to_evict[j].0 == s {
                 j += 1;
             }
+            let _t = dt::scope(Slot::ReapEvictTexturesRemove);
+            let asked = dt::now();
             let mut map = TEXTURES[s].write().unwrap_or_else(|e| e.into_inner());
+            dt::since(Slot::ReapEvictTexturesRemoveWait, asked);
             if let Some(m) = map.as_mut() {
                 for &(_, k, mem) in &to_evict[i..j] {
                     let ok = m.get(&k).is_some_and(|t| {
@@ -327,6 +338,7 @@ pub(crate) fn evict_unused(frame: u64) {
             i = j;
         }
         if !by_remove.is_empty() {
+            let _t = dt::scope(Slot::ReapEvictTexturesIndex);
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bm) = by.as_mut() {
                 for (mem, k) in by_remove {
@@ -339,6 +351,8 @@ pub(crate) fn evict_unused(frame: u64) {
                 }
             }
         }
+        super::memory::note_evicted(0, n_cands, evicted.len() as u64);
+        let _t = dt::scope(Slot::ReapEvictTexturesDrop);
         drop(evicted);
     }
 }
@@ -576,21 +590,167 @@ static UP_FALSE_DIRTY_N: AtomicU64 = AtomicU64::new(0);
 static UP_UNTRACKED_N: AtomicU64 = AtomicU64::new(0);
 static UP_CMDS_N: AtomicU64 = AtomicU64::new(0);
 static UP_BYTES_N: AtomicU64 = AtomicU64::new(0);
+// mac: for the long-frame line (`MACBOX_METAL_STATS`), both refreshes (the
+// frame's full one and the mid-frame one of newly bound textures): textures
+// handed to `take_dirty_batch`; of them never uploaded before, and of those
+// the ones whose pages were all / partly watched already (another copy's
+// tracker, or one over a view of the same pages); textures that got upload
+// commands for the first time / again, and the bytes detiled for them; the
+// re-uploads by cause ([`RE_MIP`]...), textures and bytes.
+static UP_VISIT_N: AtomicU64 = AtomicU64::new(0);
+static UP_NEW_N: AtomicU64 = AtomicU64::new(0);
+static UP_NEW_TRACKED_N: AtomicU64 = AtomicU64::new(0);
+static UP_NEW_PART_N: AtomicU64 = AtomicU64::new(0);
+static UP_FIRST_N: AtomicU64 = AtomicU64::new(0);
+static UP_FIRST_BYTES: AtomicU64 = AtomicU64::new(0);
+static UP_RE_N: AtomicU64 = AtomicU64::new(0);
+static UP_RE_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Textures and bytes per re-upload cause.
+static UP_RE_CAUSE: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+/// mac: why a subresource of a texture uploaded before is uploaded (again):
+/// it was never looked at (a finer mip a view newly takes; 0 in `hashes`);
+/// it was all zero or unmapped at its last look (1: these are its first
+/// bytes); it was uploaded and its pages were written since; untracked
+/// memory whose checksum changed.
+const RE_MIP: usize = 0;
+const RE_FILL: usize = 1;
+const RE_DIRTY: usize = 2;
+const RE_SUM: usize = 3;
+
+fn re_cause(is_tracked: bool, hash_before: u64) -> usize {
+    match (is_tracked, hash_before) {
+        (false, _) => RE_SUM,
+        (true, 0) => RE_MIP,
+        (true, 1) => RE_FILL,
+        (true, _) => RE_DIRTY,
+    }
+}
+
+/// mac: the frame's new textures' leads (ms from DirectStorage's last write
+/// report over their pages to this first look), and how many had none.
+static LEADS: Mutex<(Vec<u64>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// mac: the long-frame line's `lead_ms=` for the new textures since the
+/// last call (every present with `MACBOX_METAL_STATS`); `None`, and no
+/// lock, with the probes off (`MACBOX_DIAG_UPLOAD_PROBES`).
+pub(crate) fn take_leads() -> Option<String> {
+    if !crate::diag_ds::probes_on() {
+        return None;
+    }
+    let (mut leads, unknown) = std::mem::take(&mut *LEADS.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(crate::diag_time::lead_text(&mut leads, unknown))
+}
+
+/// mac: the upload counters the long-frame line takes per-frame deltas of
+/// ([`crate::diag_time::upload_text`] has the order). They only grow: the
+/// 5-second line takes its own deltas ([`take_upload_stats`]).
+pub(crate) fn upload_sums() -> [u64; crate::diag_time::UPLOAD_COUNTS] {
+    let c = &UP_RE_CAUSE;
+    [
+        &UP_VISIT_N,
+        &UP_NEW_N,
+        &UP_NEW_TRACKED_N,
+        &UP_NEW_PART_N,
+        &UP_FIRST_N,
+        &UP_FIRST_BYTES,
+        &UP_RE_N,
+        &UP_RE_BYTES,
+        &c[RE_MIP][0],
+        &c[RE_MIP][1],
+        &c[RE_FILL][0],
+        &c[RE_FILL][1],
+        &c[RE_DIRTY][0],
+        &c[RE_DIRTY][1],
+        &c[RE_SUM][0],
+        &c[RE_SUM][1],
+        &UP_WORK_N,
+        &UP_FALSE_DIRTY_N,
+        &UP_UNTRACKED_N,
+        &UP_CMDS_N,
+        &UP_BYTES_N,
+        &UP_TRACK_N,
+        &UP_DETACH_N,
+    ]
+    .map(|c| c.load(Ordering::Relaxed))
+}
+
+/// mac: a pass looks at `new` textures never uploaded (one counter add,
+/// with `MACBOX_METAL_STATS`).
+fn note_new(new: u64) {
+    if new != 0 && super::queue::stats_timing_on() {
+        UP_NEW_N.fetch_add(new, Ordering::Relaxed);
+    }
+}
+
+/// mac, `MACBOX_DIAG_UPLOAD_PROBES` only (the caller asked
+/// `crate::diag_ds::probes_on`, once per pass): the memory `(start, len)`
+/// of the textures never uploaded that a pass looks at, BEFORE it attaches
+/// their trackers: counts the ones whose pages something watched already
+/// (the guard lock as reader) and keeps their leads (the write-time
+/// table's mutex and [`LEADS`]), each under its own timer slot.
+#[cold]
+fn probe_new(fresh: &[(usize, usize)]) {
+    use crate::diag_time::{self as dt, Slot};
+    if fresh.is_empty() {
+        return;
+    }
+    {
+        let _t = dt::scope(Slot::QExecuteUploadProbeTracked);
+        for cover in crate::watch::watched_before(fresh) {
+            match cover {
+                2 => UP_NEW_TRACKED_N.fetch_add(1, Ordering::Relaxed),
+                1 => UP_NEW_PART_N.fetch_add(1, Ordering::Relaxed),
+                _ => 0,
+            };
+        }
+    }
+    let _t = dt::scope(Slot::QExecuteUploadProbeLead);
+    let ago: Vec<Option<u64>> = fresh.iter().map(|&(at, len)| crate::diag_ds::written_ms_ago(at, len)).collect();
+    let mut leads = LEADS.lock().unwrap_or_else(|e| e.into_inner());
+    leads.1 += ago.iter().filter(|a| a.is_none()).count() as u64;
+    leads.0.extend(ago.into_iter().flatten());
+}
+
+/// mac: a texture got the upload commands `cmds`, for the first time or
+/// again; `causes`: of a texture uploaded before, the bytes per cause.
+fn note_uploaded(tried: bool, cmds: &[UploadCmd], causes: &[u64; 4]) {
+    if super::queue::stats_timing_on() {
+        let bytes: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
+        let (n, b) = if tried { (&UP_RE_N, &UP_RE_BYTES) } else { (&UP_FIRST_N, &UP_FIRST_BYTES) };
+        n.fetch_add(1, Ordering::Relaxed);
+        b.fetch_add(bytes, Ordering::Relaxed);
+        if tried {
+            for (cause, &bytes) in UP_RE_CAUSE.iter().zip(causes) {
+                if bytes != 0 {
+                    cause[0].fetch_add(1, Ordering::Relaxed);
+                    cause[1].fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
 
 pub(crate) fn take_upload_stats(frames: f64) -> String {
     let f = frames.max(1.0);
-    let scan = UP_SCAN_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
-    let detach = UP_DETACH_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
-    let detach_n = UP_DETACH_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let track = UP_TRACK_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
-    let track_n = UP_TRACK_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let take = UP_TAKE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
-    let detile = UP_DETILE_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / f;
-    let work_n = UP_WORK_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let false_n = UP_FALSE_DIRTY_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let untrk_n = UP_UNTRACKED_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let cmds = UP_CMDS_N.swap(0, Ordering::Relaxed) as f64 / f;
-    let kib = UP_BYTES_N.swap(0, Ordering::Relaxed) as f64 / 1024.0 / f;
+    // mac: the counters only grow (the long-frame line reads them too): the
+    // window's part is what they added since the last call.
+    static WINDOW: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    let win = |c: &AtomicU64, i: usize| {
+        let v = c.load(Ordering::Relaxed);
+        v.wrapping_sub(WINDOW[i].swap(v, Ordering::Relaxed))
+    };
+    let scan = win(&UP_SCAN_NS, 0) as f64 / 1e6 / f;
+    let detach = win(&UP_DETACH_NS, 1) as f64 / 1e6 / f;
+    let detach_n = win(&UP_DETACH_N, 2) as f64 / f;
+    let track = win(&UP_TRACK_NS, 3) as f64 / 1e6 / f;
+    let track_n = win(&UP_TRACK_N, 4) as f64 / f;
+    let take = win(&UP_TAKE_NS, 5) as f64 / 1e6 / f;
+    let detile = win(&UP_DETILE_NS, 6) as f64 / 1e6 / f;
+    let work_n = win(&UP_WORK_N, 7) as f64 / f;
+    let false_n = win(&UP_FALSE_DIRTY_N, 8) as f64 / f;
+    let untrk_n = win(&UP_UNTRACKED_N, 9) as f64 / f;
+    let cmds = win(&UP_CMDS_N, 10) as f64 / f;
+    let kib = win(&UP_BYTES_N, 11) as f64 / 1024.0 / f;
     format!(
         "scan={scan:.2}ms detach={detach:.2}ms({detach_n:.1}) track={track:.2}ms({track_n:.1}) take={take:.2}ms detile={detile:.2}ms work={work_n:.1}(false={false_n:.1} untrk={untrk_n:.1}) cmds={cmds:.1}({kib:.0}KiB)"
     )
@@ -605,6 +765,11 @@ pub(crate) fn take_upload_stats(frames: f64) -> String {
 /// batched `Tracked::take_many` hold so hundreds of dirty
 /// textures sharing pages do not contend on `GUARDS` one by one.
 fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, record_stats: bool) -> Vec<DirtyWork> {
+    // mac: the pass's steps as timer slots (`q.execute.upload.*`).
+    use crate::diag_time::{self as dt, Slot};
+    if super::queue::stats_timing_on() {
+        UP_VISIT_N.fetch_add(todo.len() as u64, Ordering::Relaxed);
+    }
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
     if todo.len() >= 2 {
         struct PendingTracked {
@@ -616,10 +781,17 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         }
         let mut pending: Vec<PendingTracked> = Vec::with_capacity(todo.len());
         let t_trk = (timed && record_stats).then(std::time::Instant::now);
+        let track = dt::scope(Slot::QExecuteUploadTrack);
         // Filter eligible textures and batch-attach write-watch trackers for all
         // newly-seen ones (`tracked_state == 0`) in one `GUARDS.write()` hold.
         let mut eligible: Vec<(Arc<MetalTexture>, usize, usize, bool, bool)> = Vec::with_capacity(todo.len());
         let mut need_track_idx: Vec<usize> = Vec::new();
+        // mac: the never-uploaded ones: their number for the long-frame
+        // counts and, with `MACBOX_DIAG_UPLOAD_PROBES` (asked once per pass;
+        // nothing is gathered otherwise), their memory for the probes.
+        let probes = crate::diag_ds::probes_on();
+        let mut new = 0u64;
+        let mut fresh: Vec<(usize, usize)> = Vec::new();
         for t in todo {
             if t.target || t.gpu_written.load(Ordering::Relaxed) {
                 continue;
@@ -640,12 +812,24 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             }
             let tried = t.tried.load(Ordering::Relaxed);
             let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
+            if !tried {
+                new += 1;
+                if probes {
+                    fresh.push((memory, len));
+                }
+            }
             if t.tracked_state.load(Ordering::Acquire) == 0 {
                 need_track_idx.push(eligible.len());
             }
             eligible.push((t, memory, len, tried, mip_needed));
         }
+        note_new(new);
+        // Before any of them gets its tracker.
+        if probes {
+            probe_new(&fresh);
+        }
         if need_track_idx.len() >= 2 {
+            let _t = dt::scope(Slot::QExecuteUploadTrackAttach);
             let reqs: Vec<(usize, usize, bool)> = need_track_idx
                 .iter()
                 .map(|&idx| (eligible[idx].1, eligible[idx].2, true))
@@ -706,7 +890,9 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 }
                 pending.push(PendingTracked { tex: t, memory, len, tried, mip_needed });
             } else {
+                let at = dt::now();
                 let sum = sampled_sum(memory, len);
+                dt::since(Slot::QExecuteUploadTrackSum, at);
                 if tried && !mip_needed && t.sum.load(Ordering::Relaxed) == sum {
                     continue;
                 }
@@ -719,10 +905,12 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
                 work.push(DirtyWork { tex: t, tracked: false, tried, copy: Vec::new(), zero: Vec::new(), sum });
             }
         }
+        drop(track);
         if let Some(t0) = t_trk {
             UP_TRACK_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         let t_take = (timed && record_stats).then(std::time::Instant::now);
+        let _take = dt::scope(Slot::QExecuteUploadTake);
         if !pending.is_empty() {
             let mut active: Vec<(usize, std::sync::MutexGuard<'_, Option<crate::watch::Tracked>>)> =
                 Vec::with_capacity(pending.len());
@@ -767,6 +955,7 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         }
     } else {
         let t_take = (timed && record_stats).then(std::time::Instant::now);
+        let _take = dt::scope(Slot::QExecuteUploadTake);
         for t in todo {
             if let Some(dw) = t.take_dirty(frame) {
                 work.push(dw);
@@ -810,6 +999,9 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if work.is_empty() {
         return Vec::new();
     }
+    // mac: timed as the full refresh's phases are.
+    use crate::diag_time::{self as dt, Slot};
+    let _detile = dt::scope(Slot::QExecuteUploadDetile);
     if work.len() >= 2 {
         let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
@@ -830,6 +1022,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             })
             .collect();
         let mut stagings = Vec::new();
+        let _record = dt::scope(Slot::QExecuteUploadRecord);
         for (cmds, staging) in results {
             for c in cmds {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
@@ -845,6 +1038,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         for dw in &work {
             dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
         }
+        let _record = dt::scope(Slot::QExecuteUploadRecord);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -853,6 +1047,9 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
 }
 
 pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    // mac: the pass's steps as timer slots (`q.execute.upload.*`), beside
+    // the 5-second sums.
+    use crate::diag_time::{self as dt, Slot};
     let timed = super::queue::stats_timing_on();
     // Drain newly-bound / mip-upgraded textures directly into `out` so fast
     // read-only `VIEWED` scans never miss an `UNTRIED` / `needs_mip_upload` update.
@@ -863,6 +1060,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         Vec::new()
     };
     let t_scan = timed.then(std::time::Instant::now);
+    let scan = dt::scope(Slot::QExecuteUploadScan);
     let sweep_dead = frame.is_multiple_of(8);
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = if sweep_dead {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
@@ -993,6 +1191,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         (out, Vec::new())
     };
+    drop(scan);
     if let Some(t0) = t_scan {
         UP_SCAN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -1003,6 +1202,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             UP_DETACH_N.fetch_add(to_detach.len() as u64, Ordering::Relaxed);
         }
         let t_det = timed.then(std::time::Instant::now);
+        let _t = dt::scope(Slot::QExecuteUploadDetach);
         let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
         crate::watch::Tracked::drop_many(trackers);
         if let Some(t0) = t_det {
@@ -1019,6 +1219,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let t_detile = timed.then(std::time::Instant::now);
+    let _detile = dt::scope(Slot::QExecuteUploadDetile);
     let out = if work.is_empty() {
         Vec::new()
     } else if work.len() >= 2 {
@@ -1073,6 +1274,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             })
             .collect();
         let mut stagings = Vec::new();
+        let _record = dt::scope(Slot::QExecuteUploadRecord);
         for (cmds, staging, false_dirty) in results {
             if timed {
                 UP_FALSE_DIRTY_N.fetch_add(false_dirty, Ordering::Relaxed);
@@ -1105,6 +1307,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             let b: u64 = cmds.iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum();
             UP_BYTES_N.fetch_add(b, Ordering::Relaxed);
         }
+        let _record = dt::scope(Slot::QExecuteUploadRecord);
         for c in cmds {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
@@ -1138,6 +1341,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::TexLookup);
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     texture_of(memory as usize, &desc)
 }
@@ -1146,6 +1350,7 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::TexLookup);
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
     let own = texture_of(memory as usize, &desc)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
@@ -1180,7 +1385,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return Some(t.clone());
         }
     }
-    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = crate::diag_time::write(shard, crate::diag_time::Slot::LockTexShardW);
     let map = map.get_or_insert_with(HashMap::new);
     let mut more = 0;
     if let Some(t) = map.get(&key) {
@@ -1252,6 +1457,7 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::TexMake);
     let m = super::metal()?;
     let raw_format = pixel(desc);
     if raw_format == mtl::INVALID {
@@ -2042,6 +2248,13 @@ impl MetalTexture {
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
+        if !tried {
+            note_new(1);
+            // mac: before its tracker (a pass of one texture).
+            if crate::diag_ds::probes_on() {
+                probe_new(&[(memory, len)]);
+            }
+        }
         let is_tracked = self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
@@ -2201,6 +2414,8 @@ impl MetalTexture {
         };
         let fast_verify = VERIFY_FAST.load(Ordering::Relaxed);
         let mut zero_hits = 0u64;
+        // mac: the commands this texture adds, for the long-frame counts.
+        let cmds_before = cmds.len();
         let mut run_with_phys = |in_direct_res: bool| {
         // Snapshot live wrapped spans under one `WRAPS.read()` hold instead of
         // taking `WRAPS.read()` per dirty page and per subresource.
@@ -2220,11 +2435,14 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        // mac: the bytes uploaded per re-upload cause ([`re_cause`]).
+        let mut cause_bytes = [0u64; 4];
         if is_tracked {
             // On re-uploads, hash each touched 64 KiB page slice directly (for
             // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
             // false-dirty and unchanged re-faults skip `TILED`, detiling and blits.
             let real_changed: Vec<(usize, usize)> = if tried && !pre_dirty_pis.is_empty() {
+                let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadDetileVerify);
                 if in_direct_res {
                     for &pi in &pre_dirty_pis {
                         let p = first_page + pi;
@@ -2373,6 +2591,7 @@ impl MetalTexture {
             self.uploading.store(false, Ordering::Release);
             return;
         }
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadDetileCopy);
         // Coalesce needed tiled spans; when inside a direct Metal physical
         // reservation with no unmapped pages in those spans, read/detile
         // directly from title memory with zero `TILED` scratch copy.
@@ -2466,6 +2685,7 @@ impl MetalTexture {
                         // Sentinel 2: uploaded via partial rows, so `st.hashes[sub] == 0`
                         // ("never uploaded") does not re-upload clean subresources, while
                         // a later full-subresource touch still re-uploads rather than hash-skipping.
+                        cause_bytes[re_cause(is_tracked, st.hashes[sub])] += band_bytes as u64;
                         st.hashes[sub] = 2;
                         uploaded_any = true;
                         continue;
@@ -2534,6 +2754,7 @@ impl MetalTexture {
                     origin: [0; 3],
                     size: [mip_w, mip_h, depth],
                 });
+                cause_bytes[re_cause(is_tracked, st.hashes[sub])] += image * u64::from(depth.max(1));
                 st.hashes[sub] = hash;
                 uploaded_any = true;
             }
@@ -2574,7 +2795,9 @@ impl MetalTexture {
             if uploaded_any {
                 TEST_UPLOADS.fetch_add(1, Ordering::Relaxed);
             }
-            let _ = uploaded_any;
+            if uploaded_any {
+                note_uploaded(tried, &cmds[cmds_before..], &cause_bytes);
+            }
         }
         self.tried.store(true, Ordering::Relaxed);
         self.sum.store(sum, Ordering::Relaxed);
