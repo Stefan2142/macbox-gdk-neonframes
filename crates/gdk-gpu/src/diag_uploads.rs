@@ -17,7 +17,7 @@
 //!
 //! ```text
 //! # macbox uploads v2 start_unix=<s.micros>
-//! U <frame> <memory> <layout_size> <bytes> <min_mip>..<mips> <slices> <w>x<h> <fmt> first|re <keys> <overlap> mv=<m|-> views=<n> md=<a>..<b>|- lod=<a>..<b>|- set=<via>@-<n>|- setw=<w4>/<w5>/<w7>|- srv=<m>@-<n>|- last=<via>|- slots=<n> mds=<mask> below=<bytes>|- from=<bytes>|- chg=<in>/<out>|- up=<mask> zero=<mask> unmap=<mask> mb=<b0>,<b1>,.. hashes=<n> fol=<latest>:<held>-><held>[c]|-
+//! U <frame> <memory> <layout_size> <bytes> <min_mip>..<mips> <slices> <w>x<h> <fmt> first|re <keys> <overlap> mv=<m|-> views=<n> md=<a>..<b>|- lod=<a>..<b>|- set=<via>@-<n>|- setw=<w4>/<w5>/<w7>|- srv=<m>@-<n>|- last=<via>|- slots=<n> mds=<mask> below=<bytes>|- from=<bytes>|- chg=<in>/<out>|- up=<mask> zero=<mask> unmap=<mask> mb=<b0>,<b1>,.. hashes=<n> fol=<latest>:<held>-><held>[c]|- [skip=<frames>]
 //! H <memory> <slice>.<mip>=<linear>/<tiled> ...      up to 4 per line, after their U line
 //! V <frame> <memory> <kind> md=<m> mips=<n> lod=<f>|- w=<w4>/<w5>/<w7>|- via=<via> mv=<before>-><after> up=-<n>|y|no fol=<before>-><after>|- [UNHELD]
 //! # time <ms> frame <f>               about once a second (frame -> time for the 10 s windows)
@@ -69,7 +69,9 @@
 //! found held and the one it left held (`crate::follow_mip`); `c`: a copy
 //! source's pass (every level planned, the held level unchanged). The pass
 //! planned from `min_mip`; mips from `min_mip` below the held-before level
-//! were rechecked by content.
+//! were rechecked by content. `skip` (with `MACBOX_TEX_SKIP_UNNAMED=1`;
+//! absent otherwise, so never with the switch off): on the first upload of
+//! a texture the drains left out, the frames since its first skip.
 //!
 //! `H`: per subresource of a `first` upload, `<slice>.<mip>=` the hash of
 //! the detiled (linear) bytes written to the host texture, then of the
@@ -362,6 +364,9 @@ pub(crate) struct Upload<'a> {
     pub(crate) hashes: &'a [SubHash],
     /// `None` for a texture that does not follow its latest view.
     pub(crate) fol: Option<Fol>,
+    /// a first upload of a texture the drains left out
+    /// (`MACBOX_TEX_SKIP_UNNAMED`): frames since its first skip.
+    pub(crate) skip: Option<u64>,
 }
 
 /// One view-mip event (`V`).
@@ -433,7 +438,8 @@ fn encode_u(frame: u64, u: &Upload, overlap: u64, hashes: usize) -> [u64; WORDS]
 fn encode_m(u: &Upload) -> [u64; WORDS] {
     let m = &u.mips_seen;
     let mut w = [0u64; WORDS];
-    w[0] = KIND_M << 60;
+    // `skip` + 1 below the kind (0: none).
+    w[0] = KIND_M << 60 | u.skip.map_or(0, |a| a.min(FRAME_MASK - 1) + 1);
     w[1] = u.memory;
     w[2] = u64::from(m.up) | u64::from(m.zero) << 16 | u64::from(m.unmap) << 32;
     for (i, pair) in m.bytes.chunks(2).enumerate() {
@@ -580,9 +586,10 @@ fn u_text(w: &[u64; WORDS]) -> UText {
     UText { head, mid, hashes: w[12] & 0xffff_ffff, fol: fol_text(w[12]) }
 }
 
-/// A `U` record's `M` entry as the fields it adds: `setw=` (after `set=`)
-/// and `from=` .. `mb=` (after `below=`).
-fn m_text(m: &[u64; WORDS]) -> (String, String) {
+/// A `U` record's `M` entry as the fields it adds: `setw=` (after `set=`),
+/// `from=` .. `mb=` (after `below=`) and ` skip=` (after `fol=`,
+/// empty without).
+fn m_text(m: &[u64; WORDS]) -> (String, String, String) {
     let up = m[2] & 0xffff;
     // Mip 0 up to the highest one uploaded.
     let n = if up == 0 { 1 } else { 64 - up.leading_zeros() as usize };
@@ -598,6 +605,10 @@ fn m_text(m: &[u64; WORDS]) -> (String, String) {
             (m[2] >> 32) & 0xffff,
             bytes.join(",")
         ),
+        match m[0] & FRAME_MASK {
+            0 => String::new(),
+            a => format!(" skip={}", a - 1),
+        },
     )
 }
 
@@ -652,8 +663,8 @@ impl Lines {
         if w[0] >> 60 == KIND_M {
             match self.pending.take() {
                 Some(u) => {
-                    let (setw, rest) = m_text(w);
-                    out.push(format!("{} {setw}{}{rest} hashes={} fol={}", u.head, u.mid, u.hashes, u.fol));
+                    let (setw, rest, skip) = m_text(w);
+                    out.push(format!("{} {setw}{}{rest} hashes={} fol={}{skip}", u.head, u.mid, u.hashes, u.fol));
                 }
                 None => out.push(format!("# M without U at {:#x}", w[1])),
             }
@@ -862,6 +873,7 @@ mod tests {
             mips_seen,
             hashes,
             fol: None,
+            skip: None,
         }
     }
 
@@ -931,6 +943,14 @@ mod tests {
         u.fol = Some(Fol { latest: u8::MAX, before: u8::MAX, after: 0, copy: true });
         let line = &text(&[encode_u(5, &u, 0, 0), encode_m(&u)])[0];
         assert!(line.ends_with(" hashes=0 fol=-:-->0c"), "{line}");
+        // `MACBOX_TEX_SKIP_UNNAMED`: a first upload of a skipped texture
+        // carries its age; any other line ends as before.
+        u.skip = Some(2);
+        let line = &text(&[encode_u(5, &u, 0, 0), encode_m(&u)])[0];
+        assert!(line.ends_with(" hashes=0 fol=-:-->0c skip=2"), "{line}");
+        u.skip = Some(0);
+        let line = &text(&[encode_u(5, &u, 0, 0), encode_m(&u)])[0];
+        assert!(line.ends_with(" fol=-:-->0c skip=0"), "{line}");
         let e = ViewEvent { fol: Some((0, 3)), via: via::CACHE | via::SRV, ..view() };
         assert_eq!(text(&[encode_v(8, &e)]), ["V 8 0x200004000 2d md=3 mips=8 lod=0 w=3/8/0 via=cache.srv mv=-->3 up=no fol=0->3"]);
         let e = ViewEvent { unheld: true, ..e };

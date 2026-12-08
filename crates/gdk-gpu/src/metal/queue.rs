@@ -256,6 +256,26 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    // mac: a plane no descriptor names that the drains left out and
+    // never uploaded (`MACBOX_TEX_SKIP_UNNAMED`) is uploaded before it is
+    // shown, as the drain would have (`forced=present`); a plain field read
+    // for a texture that does not follow.
+    let skipped = |t: &Option<Arc<super::texture::MetalTexture>>| t.as_ref().is_some_and(|t| t.skipped_unuploaded());
+    if skipped(&texture) || skipped(&overlay) {
+        let mut uploads = super::Stream::default();
+        let mut staging = Vec::new();
+        for t in [texture.as_ref(), overlay.as_ref()].into_iter().flatten() {
+            if t.skipped_unuploaded() {
+                staging.extend(t.refresh_now(crate::frame::current(), &mut uploads));
+                if !t.skipped_unuploaded() {
+                    crate::follow_mip::forced(crate::follow_mip::Forced::Present);
+                }
+            }
+        }
+        if !uploads.is_empty() {
+            enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+        }
+    }
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         let _t = dt::scope(Slot::QPresentRefit);
@@ -677,15 +697,7 @@ fn upload_viewed_locked() -> (u64, bool) {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let mut staging = if full {
-        super::texture::refresh_viewed(frame, &mut uploads)
-    } else {
-        super::texture::refresh_untried(frame, &mut uploads)
-    };
-    {
-        let _t = dt::scope(Slot::QExecuteUploadLate);
-        staging.extend(crate::descriptor::metal::take_late(&mut uploads));
-    }
+    let staging = drain_uploads(full, frame, &mut uploads);
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);
     if stats_timing_on() {
@@ -702,6 +714,35 @@ fn upload_viewed_locked() -> (u64, bool) {
     let queued = staging.len() as u64;
     enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
     (queued, full)
+}
+
+/// The drain's uploads and late descriptor entries for frame `frame`
+/// (`full`: the frame's first, `refresh_viewed`; else `refresh_untried`)
+/// recorded into `uploads`; the staging to keep.
+/// mac: with `MACBOX_TEX_SKIP_UNNAMED` (one relaxed load without
+/// it), the late entries are taken BEFORE the passes, so each one's texture
+/// was queued (`add_slot` queues before the entry is made) before the
+/// passes look; a second `refresh_untried` uploads what was named during
+/// them; the entries taken are written after both, except a slot whose
+/// last entry views a texture the passes left out and never uploaded,
+/// which waits for the next drain (`take_late_skipping`). Entries made
+/// during the passes are never written in this batch.
+pub(crate) fn drain_uploads(full: bool, frame: u64, uploads: &mut super::Stream) -> Vec<super::texture::Staging> {
+    let early = crate::follow_mip::skip_on().then(crate::descriptor::metal::take_late_entries);
+    let mut staging = if full {
+        super::texture::refresh_viewed(frame, uploads)
+    } else {
+        super::texture::refresh_untried(frame, uploads)
+    };
+    let _t = dt::scope(Slot::QExecuteUploadLate);
+    match early {
+        None => staging.extend(crate::descriptor::metal::take_late(uploads)),
+        Some(late) => {
+            staging.extend(super::texture::refresh_untried(frame, uploads));
+            staging.extend(crate::descriptor::metal::take_late_skipping(late, uploads));
+        }
+    }
+    staging
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was

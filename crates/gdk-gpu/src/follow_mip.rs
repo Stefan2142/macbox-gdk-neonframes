@@ -38,6 +38,27 @@
 //! Counters (always compiled; plain adds, only ever made with the switch on)
 //! go to the long-frame line and the 5-second "metal cpu breakdown" line as
 //! `fol=[...]` ([`text`]), `fol=off` with the switch off.
+//!
+//! **`MACBOX_TEX_SKIP_UNNAMED=1`** (default off; only with
+//! `MACBOX_TEX_FOLLOW_MIN=1`, else logged as ignored; [`skip_on`]). A
+//! streaming title writes a texture's creation view into a descriptor it
+//! frees microseconds later; the view it samples comes about a frame later.
+//! With this switch the upload drains (`refresh_untried`, `refresh_viewed`
+//! with its VIEWED sweep) leave out a following texture that was never
+//! uploaded (no pass ever planned it) and that no live descriptor slot
+//! names at the drain ([`skip`]): it stays untried. When a slot names it
+//! again, the slot waits for its upload as for any texture never uploaded,
+//! from the level the followed view then gives. Copy and resolve sources
+//! and the upscaler's inputs upload it first as they upload any texture;
+//! copy and resolve destinations and a present of a display plane do so
+//! too (`forced=`). One turning
+//! GPU-written where nothing can upload it first (an unordered-access view,
+//! a render target, a lookup by a flagged resource at its memory, a GPU
+//! write with no upload before) is counted (`found=`, must stay 0) and
+//! owed its upload: the next drain, which runs before any list recorded
+//! after it, uploads it though GPU-written (as the drain that left it out
+//! would have). Counters: ` skip=[...]` at the end of `fol=[...]`
+//! ([`skip_text`]; nothing with the switch off).
 
 // Off Windows only the rules and their tests are used.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -95,6 +116,136 @@ fn init() -> bool {
         );
     }
     on
+}
+
+/// `MACBOX_TEX_SKIP_UNNAMED`: 0: not asked; 1: off (or ignored); 2: on.
+static SKIP: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `MACBOX_TEX_SKIP_UNNAMED` as asked on this thread only.
+    static FORCE_SKIP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: `MACBOX_TEX_SKIP_UNNAMED` as `Some(asked)` for this thread's
+/// drains and consumers (`None`: as the process).
+#[cfg(test)]
+pub(crate) fn force_skip(v: Option<bool>) {
+    FORCE_SKIP.with(|f| f.set(v));
+}
+
+/// Whether `MACBOX_TEX_SKIP_UNNAMED=1` applies: asked and
+/// `MACBOX_TEX_FOLLOW_MIN=1` ([`skip_applies`]). One relaxed load after
+/// the first call (each drain asks once).
+pub(crate) fn skip_on() -> bool {
+    #[cfg(test)]
+    if let Some(asked) = FORCE_SKIP.with(|f| f.get()) {
+        return skip_applies(asked, on());
+    }
+    match SKIP.load(Relaxed) {
+        0 => skip_init(),
+        s => s == 2,
+    }
+}
+
+/// The skip switch applies only with the follow switch (the textures it
+/// leaves out are following ones, uploaded later from their followed level).
+pub(crate) fn skip_applies(asked: bool, follow: bool) -> bool {
+    asked && follow
+}
+
+#[cold]
+fn skip_init() -> bool {
+    let asked = std::env::var_os("MACBOX_TEX_SKIP_UNNAMED").is_some_and(|v| v == "1");
+    let on = skip_applies(asked, on());
+    if SKIP.swap(if on { 2 } else { 1 }, Relaxed) == 0 && asked {
+        if on {
+            tracing::info!(
+                "MACBOX_TEX_SKIP_UNNAMED=1: a following texture never uploaded that no live descriptor names is not uploaded at the drains"
+            );
+        } else {
+            tracing::warn!("MACBOX_TEX_SKIP_UNNAMED=1 ignored: it needs MACBOX_TEX_FOLLOW_MIN=1");
+        }
+    }
+    on
+}
+
+/// The skip rule: a drain leaves a texture out when it follows its views,
+/// was never uploaded (`tried` false and no pass ever planned it: `held`
+/// none), no upload of it is running, and no live descriptor slot names it.
+pub(crate) fn skip(follows: bool, tried: bool, held: u8, uploading: bool, live_slots: usize) -> bool {
+    follows && !tried && held == NONE && !uploading && live_slots == 0
+}
+
+/// The `named=` histogram bucket of a skipped texture named `age` frames
+/// after its first skip: 0, 1, 2-3, 4-7, 8-15, 16 and more.
+pub(crate) fn age_bucket(age: u64) -> usize {
+    match age {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=7 => 3,
+        8..=15 => 4,
+        _ => 5,
+    }
+}
+
+/// A consumer that met a skipped texture never uploaded and uploaded it
+/// first ([`Forced`]), or that turned it GPU-written where nothing can
+/// upload it first ([`Found`]: must not happen; it is then owed its upload,
+/// which the next drain makes before any list recorded after it runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Forced {
+    /// A copy, resolve or download source, an upscaler input (`fresh`).
+    Source,
+    /// A copy or resolve destination (`fresh_to`).
+    Dest,
+    /// A display plane shown by a present (no descriptor names it).
+    Present,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// The GPU wrote it (a copy, resolve or upscale into it) with no upload before.
+    Copy,
+    /// An unordered-access view or clear of it.
+    Uav,
+    /// A render or depth target pass or clear of it.
+    Target,
+    /// A lookup by a resource with target or UAV flags at its memory.
+    Alias,
+}
+
+pub(crate) fn forced(why: Forced) {
+    add(
+        match why {
+            Forced::Source => C::ForcedSrc,
+            Forced::Dest => C::ForcedDst,
+            Forced::Present => C::ForcedPresent,
+        },
+        1,
+    );
+}
+
+pub(crate) fn found(why: Found) {
+    add(
+        match why {
+            Found::Copy => C::FoundCopy,
+            Found::Uav => C::FoundUav,
+            Found::Target => C::FoundTarget,
+            Found::Alias => C::FoundAlias,
+        },
+        1,
+    );
+}
+
+/// A skipped texture named `age` frames after its first skip.
+pub(crate) fn named(age: u64) {
+    add(C::Named, 1);
+    add(
+        [C::Named0, C::Named1, C::Named2, C::Named4, C::Named8, C::Named16][age_bucket(age)],
+        1,
+    );
 }
 
 /// Frames the followed level must stay above the held one before the watch
@@ -302,9 +453,58 @@ pub(crate) enum C {
     LeftNoSpans,
     LeftWritable,
     LeftGpuWritten,
+    /// `MACBOX_TEX_SKIP_UNNAMED`: host textures a drain left out (each
+    /// counted once, at its first skip); the bytes their first upload
+    /// would have taken then as the upload records count them (linear
+    /// bytes of the levels from the followed one whose memory is wrapped:
+    /// what `up=` compares with the U lines' `bytes`); and the full linear
+    /// bytes of those levels.
+    Skip,
+    SkipBytes,
+    SkipFull,
+    /// Skipped textures whose first upload came after a slot named them
+    /// (each once), by frames from the first skip to that upload: 0, 1,
+    /// 2-3, 4-7, 8-15, 16+.
+    Named,
+    Named0,
+    Named1,
+    Named2,
+    Named4,
+    Named8,
+    Named16,
+    /// Skipped textures named and then left out again by a later drain
+    /// (the naming slot cleared before any upload), each once.
+    Cleared,
+    /// Skipped host textures dropped (evicted, forgotten, replaced) never
+    /// uploaded, and their skip-time `up` bytes. A host object: a texture
+    /// made again later at that memory is a new one (counted again if
+    /// left out again).
+    Dropped,
+    DroppedBytes,
+    /// Skipped textures never uploaded that a copy source / destination /
+    /// a present uploaded first (textures: counted when that upload made
+    /// the first one).
+    ForcedSrc,
+    ForcedDst,
+    ForcedPresent,
+    /// Skipped textures never uploaded turning GPU-written where nothing
+    /// can upload them first (must stay 0; each is then owed its upload,
+    /// made by the next drain): a GPU write with no upload before, a UAV, a
+    /// target, a lookup by a flagged resource.
+    FoundCopy,
+    FoundUav,
+    FoundTarget,
+    FoundAlias,
+    /// Late descriptor slots whose last entry, taken before a drain's
+    /// passes, viewed a texture left out and never uploaded after them:
+    /// kept back for the next drain (named during a drain).
+    Late,
+    /// Late entries written that view a texture left out and never
+    /// uploaded (must stay 0).
+    LateUnup,
 }
 
-pub(crate) const COUNTS: usize = C::LeftGpuWritten as usize + 1;
+pub(crate) const COUNTS: usize = C::LateUnup as usize + 1;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -386,6 +586,12 @@ pub(crate) fn take_flags() -> u8 {
 /// `fol=[...]`: what the counters added from `before` to `now` (the
 /// gauges as they are now), or `fol=off` with the switch off.
 pub(crate) fn text(now: &[u64; COUNTS], before: &[u64; COUNTS], on: bool) -> String {
+    text_with(now, before, on, on && skip_on())
+}
+
+/// [`text`], with ` skip=[...]` ([`skip_text`]) before its closing bracket
+/// when `skip` (the skip switch applies): nothing changes without it.
+pub(crate) fn text_with(now: &[u64; COUNTS], before: &[u64; COUNTS], on: bool, skip: bool) -> String {
     if !on {
         return "off".into();
     }
@@ -395,7 +601,7 @@ pub(crate) fn text(now: &[u64; COUNTS], before: &[u64; COUNTS], on: bool) -> Str
     format!(
         "[on={} srv={} def0={} copy0={} lower={}({}KiB) rise={}({}mips) first_trim={}({}lv {}KiB) noview={} below={} \
          unheld={} watch={}(-{}KiB) retrack={} copy_to={} pin=[sync={} mirror={} cache={} other={}] \
-         vlock={}({:.2}ms) left=[target={} mip1={} kind={} xor={} writable={} gpu={}]]",
+         vlock={}({:.2}ms) left=[target={} mip1={} kind={} xor={} writable={} gpu={}]{}]",
         gauge(C::Following),
         d(C::NoteSrv),
         d(C::NoteDefault),
@@ -426,6 +632,53 @@ pub(crate) fn text(now: &[u64; COUNTS], before: &[u64; COUNTS], on: bool) -> Str
         d(C::LeftNoSpans),
         d(C::LeftWritable),
         d(C::LeftGpuWritten),
+        if skip { skip_text(now, before) } else { String::new() },
+    )
+}
+
+/// ` skip=[...]`: what `MACBOX_TEX_SKIP_UNNAMED`'s counters added from
+/// `before` to `now` (all counts are textures, each counted once):
+/// - `n` host textures a drain left out (at their first skip);
+/// - `up=KiB` the bytes their first upload would have taken then as the U
+///   records count them (wrapped levels from the followed one), `full=KiB`
+///   the same levels whole;
+/// - `named=n(0:a 1:b 2-3:c 4-7:d 8-15:e 16+:f)` skipped ones whose first
+///   upload came after a slot named them, by frames from skip to upload;
+/// - `cleared=n` named, then left out again (the slot went before any upload);
+/// - `dropped=n(KiB)` host objects dropped never uploaded (`up` bytes);
+/// - `forced=[src= dst= present=]` uploaded first by a copy source /
+///   destination / a present;
+/// - `found=[copy= uav= rt= alias=]` turning GPU-written where nothing could
+///   upload them first (must stay 0; owed, uploaded by the next drain);
+/// - `late=` late slots kept back a drain (their last entry viewed one left
+///   out and not uploaded); `late_unup=` such entries written (must stay 0).
+pub(crate) fn skip_text(now: &[u64; COUNTS], before: &[u64; COUNTS]) -> String {
+    let d = |c: C| now[c as usize].wrapping_sub(before[c as usize]);
+    format!(
+        " skip=[{} up={}KiB full={}KiB named={}(0:{} 1:{} 2-3:{} 4-7:{} 8-15:{} 16+:{}) cleared={} dropped={}({}KiB) \
+         forced=[src={} dst={} present={}] found=[copy={} uav={} rt={} alias={}] late={} late_unup={}]",
+        d(C::Skip),
+        d(C::SkipBytes) >> 10,
+        d(C::SkipFull) >> 10,
+        d(C::Named),
+        d(C::Named0),
+        d(C::Named1),
+        d(C::Named2),
+        d(C::Named4),
+        d(C::Named8),
+        d(C::Named16),
+        d(C::Cleared),
+        d(C::Dropped),
+        d(C::DroppedBytes) >> 10,
+        d(C::ForcedSrc),
+        d(C::ForcedDst),
+        d(C::ForcedPresent),
+        d(C::FoundCopy),
+        d(C::FoundUav),
+        d(C::FoundTarget),
+        d(C::FoundAlias),
+        d(C::Late),
+        d(C::LateUnup),
     )
 }
 
@@ -577,5 +830,61 @@ mod tests {
         );
         assert!(text(&now, &before, true).contains(" lower=2(3KiB) "));
         assert!(text(&now, &before, true).contains(" pin=[sync=5 "));
+    }
+
+    #[test]
+    fn skip_unnamed_rule_takes_only_a_following_texture_never_uploaded_and_unnamed() {
+        assert!(skip(true, false, NONE, false, 0), "the creation view's texture after its slot went");
+        assert!(!skip(false, false, NONE, false, 0), "a texture that does not follow: as today");
+        assert!(!skip(true, true, NONE, false, 0), "uploaded once (or tried): as today");
+        assert!(!skip(true, false, 3, false, 0), "a pass planned it: as today");
+        assert!(!skip(true, false, NONE, true, 0), "an upload of it is running: as today");
+        assert!(!skip(true, false, NONE, false, 1), "a live slot names it: uploaded");
+    }
+
+    #[test]
+    fn skip_unnamed_applies_only_with_follow_min() {
+        assert!(skip_applies(true, true));
+        assert!(!skip_applies(true, false), "asked without MACBOX_TEX_FOLLOW_MIN: ignored");
+        assert!(!skip_applies(false, true));
+        force(Some((false, 0)));
+        force_skip(Some(true));
+        assert!(!skip_on(), "ignored without the follow switch");
+        force(Some((true, 0)));
+        assert!(skip_on());
+        force_skip(Some(false));
+        assert!(!skip_on(), "off");
+        force_skip(None);
+        force(None);
+    }
+
+    #[test]
+    fn skip_unnamed_ages_and_text() {
+        let b: Vec<usize> = [0, 1, 2, 3, 4, 7, 8, 15, 16, 900].iter().map(|&a| age_bucket(a)).collect();
+        assert_eq!(b, [0, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+        let before = [0; COUNTS];
+        let mut now = [0; COUNTS];
+        now[C::Skip as usize] = 3;
+        now[C::SkipBytes as usize] = 5 << 10;
+        now[C::SkipFull as usize] = 9 << 10;
+        now[C::Named as usize] = 2;
+        now[C::Cleared as usize] = 1;
+        now[C::Named1 as usize] = 1;
+        now[C::Named16 as usize] = 1;
+        now[C::Dropped as usize] = 1;
+        now[C::DroppedBytes as usize] = 2 << 10;
+        now[C::ForcedDst as usize] = 4;
+        assert_eq!(
+            skip_text(&now, &before),
+            " skip=[3 up=5KiB full=9KiB named=2(0:0 1:1 2-3:0 4-7:0 8-15:0 16+:1) cleared=1 dropped=1(2KiB) \
+             forced=[src=0 dst=4 present=0] found=[copy=0 uav=0 rt=0 alias=0] late=0 late_unup=0]"
+        );
+        // Without the skip switch `fol=` is exactly as before; with it the
+        // group closes the bracket.
+        let off = text_with(&now, &before, true, false);
+        assert!(off.ends_with(" gpu=0]]") && !off.contains("skip="), "{off}");
+        let on = text_with(&now, &before, true, true);
+        assert_eq!(on, format!("{} skip=[3 up=5KiB full=9KiB named=2(0:0 1:1 2-3:0 4-7:0 8-15:0 16+:1) cleared=1 dropped=1(2KiB) forced=[src=0 dst=4 present=0] found=[copy=0 uav=0 rt=0 alias=0] late=0 late_unup=0]]", &off[..off.len() - 1]));
+        assert_eq!(text_with(&now, &before, false, true), "off");
     }
 }

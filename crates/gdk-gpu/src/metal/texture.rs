@@ -152,6 +152,14 @@ pub(crate) struct MetalTexture {
     /// The level its write-watch tracker was made for (its range:
     /// `follow_mip::watch_range`). Stored under `tracked`.
     watch_mip: AtomicU8,
+    /// mac: `MACBOX_TEX_SKIP_UNNAMED`: [`SKIP_NEVER`], or the frame
+    /// a drain first left it out ([`MetalTexture::skip_now`]) with
+    /// [`SKIP_NAMED`] set once a slot named it after and [`SKIP_OWED`]
+    /// while it is owed its first upload. Only ever set on a following
+    /// texture with the switch on.
+    skip: AtomicU64,
+    /// mac: the `up` bytes counted at its first skip (`dropped=`).
+    skip_bytes: AtomicU64,
     views: RwLock<HashMap<ViewKey, Object>>,
     /// Compute-writable twin for depth/stencil textures written through UAVs.
     twin: OnceLock<Option<DepthTwin>>,
@@ -226,6 +234,12 @@ impl Drop for MetalTexture {
         }
         if self.follow {
             self.follow_unwatched(0);
+            // mac: `MACBOX_TEX_SKIP_UNNAMED`'s `dropped=`: this host
+            // object was left out and never uploaded.
+            if *self.skip.get_mut() != SKIP_NEVER && !*self.tried.get_mut() {
+                crate::follow_mip::add(crate::follow_mip::C::Dropped, 1);
+                crate::follow_mip::add(crate::follow_mip::C::DroppedBytes, *self.skip_bytes.get_mut());
+            }
         }
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
@@ -649,6 +663,105 @@ pub(crate) fn has_untried() -> bool {
     HAS_UNTRIED.load(Ordering::Acquire)
 }
 
+/// mac: `MetalTexture::skip`: never left out by a drain.
+const SKIP_NEVER: u64 = u64::MAX;
+/// mac: `MetalTexture::skip`: a slot named it after its first skip.
+const SKIP_NAMED: u64 = 1 << 63;
+/// mac: `MetalTexture::skip`: it turned GPU-written before its first
+/// upload: the next drain uploads it all the same ([`MetalTexture::owed`]).
+const SKIP_OWED: u64 = 1 << 62;
+/// mac: `MetalTexture::skip`: named, then left out again (`cleared=`).
+const SKIP_CLEARED: u64 = 1 << 61;
+/// mac: `MetalTexture::skip`: its first pass ran (`named=` counted).
+const SKIP_DONE: u64 = 1 << 60;
+/// mac: `MetalTexture::skip`: the frame bits.
+const SKIP_FRAME: u64 = SKIP_DONE - 1;
+
+/// mac: `MACBOX_TEX_SKIP_UNNAMED` at an upload drain: leaves out of
+/// `todo` every texture `crate::follow_mip::skip` takes
+/// ([`MetalTexture::skip_now`]); they stay untried, out of the queue, until
+/// a slot names one ([`add_slot`] queues it again and that slot waits).
+/// Nothing when the switch does not apply (one relaxed load).
+fn skip_unnamed(todo: &mut Vec<Arc<MetalTexture>>) {
+    #[cfg(test)]
+    if let Some(hook) = DRAIN_HOOK.with(|h| h.borrow_mut()[0].take()) {
+        hook();
+    }
+    if crate::follow_mip::skip_on() {
+        todo.retain(|t| !t.skip_now());
+    }
+    #[cfg(test)]
+    if let Some(hook) = DRAIN_HOOK.with(|h| h.borrow_mut()[1].take()) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run once in this thread's next [`found_skipped`] that queues,
+    /// after the queueing, before the texture is marked GPU-written.
+    static FOUND_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_found_hook(hook: Box<dyn FnOnce()>) {
+    FOUND_HOOK.with(|h| *h.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+type DrainHooks = [Option<Box<dyn FnOnce()>>; 2];
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run once at the next [`skip_unnamed`] of this thread, before
+    /// (`[0]`) or after (`[1]`) its decisions (an injected interleaving).
+    static DRAIN_HOOK: std::cell::RefCell<DrainHooks> = const { std::cell::RefCell::new([None, None]) };
+}
+
+/// Tests: `hook` runs at this thread's next upload pass, before (`after`
+/// false) or after the skip decisions.
+#[cfg(test)]
+pub(crate) fn test_drain_hook(after: bool, hook: Box<dyn FnOnce()>) {
+    DRAIN_HOOK.with(|h| h.borrow_mut()[usize::from(after)] = Some(hook));
+}
+
+/// mac: `t` turns GPU-written (`why`) where nothing can upload it
+/// first, while a drain had left it out and it was never uploaded
+/// (`MACBOX_TEX_SKIP_UNNAMED`; must not happen: `found=`, the first 8
+/// logged). It is made safe all the same: it is owed its upload
+/// ([`SKIP_OWED`]), queued for the next drain, which runs before the
+/// submission of any list recorded after this (`crate::metal::queue::
+/// execute` uploads before it queues the lists), and the drains take it
+/// though GPU-written; a copy into it uploads it first (`fresh_to`). So
+/// the GPU writes over what the title wrote, as when the drain uploaded
+/// it. Nothing for a texture that does not follow (a plain field read).
+fn found_skipped(t: &Arc<MetalTexture>, why: crate::follow_mip::Found) {
+    if !t.skipped_unuploaded() {
+        return;
+    }
+    if t.skip.fetch_or(SKIP_OWED, Ordering::AcqRel) & SKIP_OWED == 0 {
+        crate::follow_mip::found(why);
+        // Owed is set above, before it is queued: a drain that takes it
+        // from the queue sees it owed and never leaves it out again
+        // (`skip_now`), whether or not it is GPU-written yet.
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+        #[cfg(test)]
+        if let Some(hook) = FOUND_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        static SEEN: AtomicU64 = AtomicU64::new(0);
+        if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                memory = format_args!("{:#x}", t.memory),
+                ?why,
+                mips = t.mips,
+                "metal: a texture never uploaded (MACBOX_TEX_SKIP_UNNAMED) turns GPU-written: uploaded at the next drain"
+            );
+        }
+    }
+}
+
 /// mac: [`note_viewed_mip`], and with `MACBOX_DIAG_UPLOAD_PROBES`
 /// and the upload log on, its view-mip event (`V` line) and the texture's
 /// view summary for its `U` lines; `note` describes the view (called only
@@ -950,6 +1063,12 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) -> bool {
         t.last_used.store(f, Ordering::Relaxed);
     }
     t.live_slots.fetch_add(1, Ordering::Relaxed);
+    // mac: `MACBOX_TEX_SKIP_UNNAMED`'s `named=` (a plain field read
+    // for a texture that does not follow). The upload is queued below as
+    // for any texture never uploaded.
+    if t.follow {
+        t.note_named();
+    }
     if !t.listed.load(Ordering::Relaxed) && !t.listed.swap(true, Ordering::Relaxed) {
         VIEWED
             .write()
@@ -1361,7 +1480,8 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
         let mut new = 0u64;
         let mut fresh: Vec<(usize, usize)> = Vec::new();
         for t in todo {
-            if t.target || t.gpu_written.load(Ordering::Relaxed) {
+            // mac: `MetalTexture::owed` (a plain field read without it).
+            if t.target || (t.gpu_written.load(Ordering::Relaxed) && !t.owed()) {
                 continue;
             }
             let prev_frame = t.checked.swap(frame, Ordering::Relaxed);
@@ -1378,7 +1498,9 @@ fn take_dirty_batch(frame: u64, todo: Vec<Arc<MetalTexture>>, timed: bool, recor
             if slices.saturating_mul(mips) == 0 {
                 continue;
             }
-            let tried = t.tried.load(Ordering::Relaxed);
+            // mac: a texture owed its first upload is taken as never
+            // uploaded (`MetalTexture::owed`; a plain field read without it).
+            let tried = t.tried.load(Ordering::Relaxed) && !t.owed();
             let mip_needed = t.needs_mip_upload.swap(false, Ordering::AcqRel);
             if !tried {
                 new += 1;
@@ -1573,7 +1695,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
-    let filtered: Vec<Arc<MetalTexture>> = todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed)).collect();
+    // mac: a texture owed its first upload is taken though GPU-written
+    // (`MetalTexture::owed`; a plain field read for one that does not follow).
+    let mut filtered: Vec<Arc<MetalTexture>> =
+        todo.into_iter().filter(|t| !t.gpu_written.load(Ordering::Relaxed) || t.owed()).collect();
+    // mac: `MACBOX_TEX_SKIP_UNNAMED` (one relaxed load without it).
+    skip_unnamed(&mut filtered);
     let stale = filtered
         .iter()
         .filter(|t| t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire))
@@ -1660,7 +1787,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     // (`MACBOX_TEX_FOLLOW_MIN`), the next scan reads its tracker bit afresh,
     // as the sweep does (one relaxed load without the switch).
     let sweep_dead = frame.is_multiple_of(8) || follow_flags & crate::follow_mip::RETRACKED != 0;
-    let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = if sweep_dead {
+    let (mut todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = if sweep_dead {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() && initial_untried.is_empty() {
             return Vec::new();
@@ -1798,6 +1925,12 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         (out, Vec::new())
     };
+    // mac: `MACBOX_TEX_SKIP_UNNAMED` (one relaxed load without it),
+    // over everything this pass takes: the queue (`initial_untried`, with
+    // the narrowings due) and what the VIEWED sweep or scan added (which
+    // already pass over entries no live slot names, so from those only a
+    // slot cleared since the scan read it is left out).
+    skip_unnamed(&mut todo);
     drop(scan);
     if let Some(t0) = t_scan {
         UP_SCAN_NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1983,6 +2116,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             && needed & !t.usage == 0
         {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+                found_skipped(t, crate::follow_mip::Found::Alias);
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
@@ -2004,6 +2138,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         // resource placed over others' memory.
         if needed & !t.usage == 0 {
             if desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+                found_skipped(t, crate::follow_mip::Found::Alias);
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
             let f = crate::frame::current();
@@ -2199,6 +2334,8 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         unwatched: AtomicU64::new(0),
         held: AtomicU8::new(crate::follow_mip::NONE),
         watch_mip: AtomicU8::new(0),
+        skip: AtomicU64::new(SKIP_NEVER),
+        skip_bytes: AtomicU64::new(0),
         diag: OnceLock::new(),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
@@ -2229,13 +2366,15 @@ impl MetalTexture {
 }
 
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
-pub(crate) fn note_unordered(t: &MetalTexture) {
+pub(crate) fn note_unordered(t: &Arc<MetalTexture>) {
+    found_skipped(t, crate::follow_mip::Found::Uav);
     follow_gpu_written(t);
     t.gpu_written.store(true, Ordering::Relaxed);
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
-pub(crate) fn note_target(t: &MetalTexture) {
+pub(crate) fn note_target(t: &Arc<MetalTexture>) {
+    found_skipped(t, crate::follow_mip::Found::Target);
     follow_gpu_written(t);
     t.gpu_written.store(true, Ordering::Relaxed);
 }
@@ -2700,6 +2839,8 @@ impl MetalTexture {
                         unwatched: AtomicU64::new(0),
                         held: AtomicU8::new(crate::follow_mip::NONE),
                         watch_mip: AtomicU8::new(0),
+                        skip: AtomicU64::new(SKIP_NEVER),
+                        skip_bytes: AtomicU64::new(0),
                         diag: OnceLock::new(),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
@@ -2835,6 +2976,145 @@ impl MetalTexture {
             self.follow_unwatched(0);
         }
         g.take()
+    }
+
+    /// mac: `MACBOX_TEX_SKIP_UNNAMED` at a drain: whether the rule
+    /// (`crate::follow_mip::skip`) leaves this texture out now; its first
+    /// skip is counted (`skip=`, with the bytes its upload would have taken).
+    fn skip_now(&self) -> bool {
+        // An owed texture (`found_skipped`) is never left out again.
+        let follows = self.follow && !self.target && !self.gpu_written.load(Ordering::Relaxed) && !self.owed();
+        if !crate::follow_mip::skip(
+            follows,
+            self.tried.load(Ordering::Acquire),
+            self.held.load(Ordering::Acquire),
+            self.uploading.load(Ordering::Acquire),
+            self.live_slots.load(Ordering::Acquire),
+        ) {
+            return false;
+        }
+        use crate::follow_mip::{self as fm, C};
+        let frame = crate::frame::current() & SKIP_FRAME;
+        match self.skip.compare_exchange(SKIP_NEVER, frame, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                let (up, full) = self.first_bytes();
+                self.skip_bytes.store(up, Ordering::Relaxed);
+                fm::add(C::Skip, 1);
+                fm::add(C::SkipBytes, up);
+                fm::add(C::SkipFull, full);
+            }
+            // Named since its first skip and left out again: the slot went
+            // before any upload (`cleared=`, once).
+            Err(s) if s & SKIP_NAMED != 0 && s & SKIP_CLEARED == 0 => {
+                if self.skip.fetch_or(SKIP_CLEARED, Ordering::AcqRel) & SKIP_CLEARED == 0 {
+                    fm::add(C::Cleared, 1);
+                }
+            }
+            Err(_) => {}
+        }
+        true
+    }
+
+    /// mac: a drain left it out (`MACBOX_TEX_SKIP_UNNAMED`) and it was
+    /// never uploaded since: a consumer must upload it before using it.
+    /// False for every texture that does not follow (a plain field read).
+    pub(crate) fn skipped_unuploaded(&self) -> bool {
+        self.follow && self.skip.load(Ordering::Acquire) != SKIP_NEVER && !self.tried.load(Ordering::Acquire)
+    }
+
+    /// mac: it turned GPU-written before its first upload while a
+    /// drain had left it out ([`found_skipped`]): the drains, a copy source
+    /// and a copy destination take it though GPU-written and as never
+    /// uploaded (whatever `tried` says: a copy into it sets that), once,
+    /// until a pass is done with it ([`MetalTexture::mark_tried`]). False
+    /// for every texture that does not follow (a plain field read).
+    pub(crate) fn owed(&self) -> bool {
+        if !self.follow {
+            return false;
+        }
+        let s = self.skip.load(Ordering::Acquire);
+        s != SKIP_NEVER && s & SKIP_OWED != 0
+    }
+
+    /// The upload pass is done with it (it uploaded, or found nothing to).
+    /// mac: a following texture owed its first upload is paid
+    /// ([`MetalTexture::owed`]; a plain field read for any other).
+    /// `named=`: a skipped texture's first pass after a slot named it
+    /// (`first`: the pass took it as never uploaded), with the frames
+    /// from its first skip, once.
+    fn mark_tried(&self, first: bool) {
+        self.tried.store(true, Ordering::Relaxed);
+        if self.follow {
+            let s = self.skip.load(Ordering::Acquire);
+            if s != SKIP_NEVER {
+                if first && s & SKIP_NAMED != 0 && s & SKIP_DONE == 0 && self.skip.fetch_or(SKIP_DONE, Ordering::AcqRel) & SKIP_DONE == 0 {
+                    crate::follow_mip::named(crate::frame::current().saturating_sub(s & SKIP_FRAME));
+                }
+                if s & SKIP_OWED != 0 {
+                    self.skip.fetch_and(!SKIP_OWED, Ordering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// mac: a slot names this following texture: if a drain left it
+    /// out before, it is marked named (`named=` counts it at its first
+    /// pass, [`MetalTexture::mark_tried`]).
+    fn note_named(&self) {
+        let s = self.skip.load(Ordering::Relaxed);
+        if s == SKIP_NEVER || s & SKIP_NAMED != 0 {
+            return;
+        }
+        self.skip.fetch_or(SKIP_NAMED, Ordering::AcqRel);
+    }
+
+    /// mac: frames since a drain first left it out, for the first
+    /// upload record of a skipped texture (`None`: never skipped; a plain
+    /// field read for a texture that does not follow).
+    fn skip_age(&self) -> Option<u64> {
+        if !self.follow {
+            return None;
+        }
+        let s = self.skip.load(Ordering::Relaxed);
+        (s != SKIP_NEVER).then(|| crate::frame::current().saturating_sub(s & SKIP_FRAME))
+    }
+
+    /// mac: the linear bytes a first upload of this texture would
+    /// take now, `(up, full)`: every slice's mips from its followed level
+    /// (0 with none), as the pass plans a texture no pass planned before;
+    /// `up` leaves out the subresources whose memory no wrap holds, as the
+    /// pass does (`span_unwrapped`), so it is what the upload records'
+    /// `bytes` would count (all-zero and unmapped pages are not known
+    /// before a first look, so `up` can still be above it); `full` all of them.
+    fn first_bytes(&self) -> (u64, u64) {
+        let Some(layout) = self.layout.as_ref() else { return (0, 0) };
+        let mips = self.mips.min(layout.mips.len() as u32);
+        let len = layout.size as usize;
+        if mips == 0 || len == 0 {
+            return (0, 0);
+        }
+        let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
+        let latest = self.latest.load(Ordering::Relaxed);
+        let from = if latest == crate::follow_mip::NONE { 0 } else { u32::from(latest).min(mips - 1) };
+        let direct = crate::watch::with_metal_physical_read(self.memory, len, |d| d);
+        let wrapped = if direct { super::memory::wrapped_spans_in(self.memory, self.memory + len) } else { Vec::new() };
+        let (mut up, mut full) = (0u64, 0u64);
+        for slice in 0..slices {
+            for m in from..mips {
+                let info = &layout.mips[m as usize];
+                let bytes = u64::from(info.width)
+                    * u64::from(layout.desc.element_bytes)
+                    * u64::from(info.height)
+                    * u64::from(layout.subresource_depth(m));
+                full += bytes;
+                let (a, b) = self.spans.get((slice * mips + m) as usize).copied().unwrap_or((0, len));
+                let (lo, hi) = (self.memory + a, self.memory + b);
+                if !direct || wrapped.iter().any(|&(s, e)| s < hi && lo < e) {
+                    up += bytes;
+                }
+            }
+        }
+        (up, full)
     }
 
     /// mac: its tracker now leaves `bytes` of its layout out (0:
@@ -3010,7 +3290,11 @@ impl MetalTexture {
 
     /// The GPU wrote the texture (a copy into it): mark it GPU-written so
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
-    pub(crate) fn gpu_wrote(&self) {
+    pub(crate) fn gpu_wrote(self: &Arc<Self>) {
+        // mac: every GPU write into a texture that can follow comes
+        // after `fresh_to` (copies, resolves), which uploads a skipped one
+        // first; `found=copy` would show one that did not.
+        found_skipped(self, crate::follow_mip::Found::Copy);
         follow_gpu_written(self);
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
@@ -3148,7 +3432,8 @@ impl MetalTexture {
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
-        if self.target || self.gpu_written.load(Ordering::Relaxed) {
+        // mac: `MetalTexture::owed` (a plain field read without it).
+        if self.target || (self.gpu_written.load(Ordering::Relaxed) && !self.owed()) {
             return None;
         }
         let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
@@ -3160,7 +3445,8 @@ impl MetalTexture {
         if len == 0 {
             return None;
         }
-        let tried = self.tried.load(Ordering::Relaxed);
+        // mac: `MetalTexture::owed` (a plain field read without it).
+        let tried = self.tried.load(Ordering::Relaxed) && !self.owed();
         let mip_needed = self.needs_mip_upload.swap(false, Ordering::AcqRel);
         let slices = if layout.desc.dimension == gdk_formats::texture::Dimension::Tex3d { 1 } else { self.depth_or_layers };
         let mips = self.mips.min(layout.mips.len() as u32);
@@ -3334,7 +3620,7 @@ impl MetalTexture {
                 }
                 st.hashes.fill(1);
                 st.page_hashes.fill(1);
-                self.tried.store(true, Ordering::Relaxed);
+                self.mark_tried(!tried);
                 self.uploading.store(false, Ordering::Release);
                 return;
             }
@@ -3622,7 +3908,7 @@ impl MetalTexture {
                     all_zero();
                 }
                 self.sum.store(1, Ordering::Relaxed);
-                self.tried.store(true, Ordering::Relaxed);
+                self.mark_tried(!tried);
                 self.uploading.store(false, Ordering::Release);
                 return;
             }
@@ -3639,7 +3925,7 @@ impl MetalTexture {
                     st.page_hashes[pi] = h;
                 }
             }
-            self.tried.store(true, Ordering::Relaxed);
+            self.mark_tried(!tried);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
             return;
@@ -3974,6 +4260,9 @@ impl MetalTexture {
                             after: self.held.load(Ordering::Acquire),
                             copy: all,
                         }),
+                        // mac: `MACBOX_TEX_SKIP_UNNAMED`'s `skip=` (a
+                        // first upload of a texture the drains left out).
+                        skip: if tried { None } else { self.skip_age() },
                     });
                 }
             }
@@ -3995,7 +4284,7 @@ impl MetalTexture {
                 }
             }
         }
-        self.tried.store(true, Ordering::Relaxed);
+        self.mark_tried(!tried);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
         };
@@ -4704,5 +4993,225 @@ mod tests {
         assert_eq!(steps[4], [0], "the copy rechecks mips 0-2: mip 0 was never uploaded, 1-2 did not change");
         assert!(steps[5].is_empty(), "the default view's lowering finds nothing changed");
         assert_eq!(lv.0, 0);
+    }
+
+    // mac: `MACBOX_TEX_SKIP_UNNAMED` through the real drains
+    // (`refresh_untried`, `refresh_viewed` with and without its sweep).
+
+    /// Frames for the drains: `SWEEP` is a multiple of 8 (the VIEWED sweep
+    /// runs), `SCAN` is not.
+    const SCAN: u64 = (1 << 41) + 1;
+    const SWEEP: u64 = 1 << 41;
+
+    /// A streamed texture's creation: a view of `level` written into a slot
+    /// (which waits for the upload) and that slot freed before any drain.
+    fn creation(t: &Arc<MetalTexture>, level: u8) {
+        let mut slot = NONE;
+        view(t, &mut slot, level, Path::Srv);
+        assert!(add_slot(t), "the creation slot waits for an upload");
+        view(t, &mut slot, NONE, Path::Srv);
+        remove_slot(t);
+    }
+
+    /// `refresh_untried` in `frame`: the mips whose hashes changed in each of `ts`.
+    fn mid_frame_of(ts: &[&Arc<MetalTexture>], frame: u64) -> Vec<u32> {
+        let before: Vec<Vec<u64>> = ts.iter().map(|t| hashes(t)).collect();
+        drop(refresh_untried(frame, &mut Stream::default()));
+        ts.iter().zip(before).flat_map(|(t, b)| test_changed(t, &b)).collect()
+    }
+
+    fn full(t: &Arc<MetalTexture>, frame: u64) -> Vec<u32> {
+        let before = hashes(t);
+        drop(refresh_viewed(frame, &mut Stream::default()));
+        test_changed(t, &before)
+    }
+
+    fn queued(t: &Arc<MetalTexture>) -> bool {
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|u| Arc::ptr_eq(u, t))
+    }
+
+    #[test]
+    fn skip_unnamed_creation_view_stays_untried_through_both_drains_and_the_sweep() {
+        needs_bridge!("skip_unnamed_creation_view_stays_untried_through_both_drains_and_the_sweep");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = followed(512, 4, 1);
+        fm::force_skip(Some(true));
+        let (skips, bytes, full_bytes) = (fm::get(C::Skip), fm::get(C::SkipBytes), fm::get(C::SkipFull));
+        creation(&t, 0);
+        assert!(queued(&t));
+        let before = hashes(&t);
+        drop(refresh_untried(SCAN, &mut Stream::default()));
+        assert_eq!(test_changed(&t, &before), [] as [u32; 0], "the mid-frame drain leaves it out");
+        assert!(!t.tried.load(Ordering::Relaxed) && !queued(&t), "untried, out of the queue");
+        assert_eq!(fm::get(C::Skip), skips + 1);
+        let (up, all) = t.first_bytes();
+        assert_eq!((fm::get(C::SkipBytes) - bytes, fm::get(C::SkipFull) - full_bytes), (up, all), "the bytes its upload would have taken");
+        // 512x512 RGBA8, mips 0-3 (the creation view's level 0), every slice wrapped or none watched.
+        assert_eq!(all, (512 * 512 + 256 * 256 + 128 * 128 + 64 * 64) * 4);
+        assert!(up <= all);
+        // The frame's full drain, with the texture queued again (as a
+        // narrowing or a second listing would) and in VIEWED: the scan ...
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+        assert_eq!(full(&t, SCAN), [] as [u32; 0], "the full drain's queue leaves it out");
+        // ... and the sweep.
+        UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        HAS_UNTRIED.store(true, Ordering::Release);
+        assert_eq!(full(&t, SWEEP), [] as [u32; 0], "so does the VIEWED sweep");
+        assert!(hashes(&t).iter().all(|&h| h == 0), "nothing of it was ever uploaded");
+        assert!(!t.tried.load(Ordering::Relaxed));
+        assert_eq!(fm::get(C::Skip), skips + 1, "counted once");
+        assert!(t.skipped_unuploaded());
+        fm::force_skip(None);
+        follow_done(&t);
+    }
+
+    #[test]
+    fn skip_unnamed_a_later_view_uploads_from_the_level_it_gives_before_the_draw() {
+        needs_bridge!("skip_unnamed_a_later_view_uploads_from_the_level_it_gives_before_the_draw");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        for (drain, label) in [(0, "mid-frame"), (1, "full, scan"), (2, "full, sweep")] {
+            let (t, _mem) = followed(512, 4, 1);
+            fm::force_skip(Some(true));
+            creation(&t, 0);
+            assert_eq!(mid_frame_of(&[&t], SCAN), [] as [u32; 0]);
+            let named = fm::get(C::Named);
+            let age0 = fm::get(C::Named0);
+            // The real view, a frame later in the title: MostDetailedMip 3 in another slot.
+            let mut b = NONE;
+            view(&t, &mut b, 3, Path::Srv);
+            assert!(add_slot(&t), "{label}: the slot naming it waits for its upload");
+            assert_eq!(fm::get(C::Named), named, "{label}: counted at its upload, not at the naming");
+            let changed = match drain {
+                0 => mid_frame_of(&[&t], SCAN + 2),
+                1 => full(&t, SCAN + 2),
+                _ => full(&t, SWEEP + 8),
+            };
+            assert_eq!(fm::get(C::Named), named + 1, "{label}");
+            assert_eq!(fm::get(C::Named0), age0 + 1, "{label}: the same frame here");
+            assert_eq!(changed, [3], "{label}: uploaded from the followed level, mips 0-2 never");
+            assert_eq!(levels(&t), (3, 3, 3), "{label}");
+            assert!(t.tried.load(Ordering::Relaxed) && !t.skipped_unuploaded());
+            assert!(!queue_upload(&t), "{label}: nothing more to wait for");
+            remove_slot(&t);
+            fm::force_skip(None);
+            follow_done(&t);
+        }
+    }
+
+    #[test]
+    fn skip_unnamed_off_or_without_follow_min_uploads_as_today() {
+        needs_bridge!("skip_unnamed_off_or_without_follow_min_uploads_as_today");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        // Creation view, slot freed, mid-frame drain; the real view at 3,
+        // mid-frame drain; a full drain with its sweep.
+        let run = |follow: bool, skip: Option<bool>| {
+            let (t, _mem) = follow_texture(512, 4, 1, false, 0, follow);
+            fm::force_skip(skip);
+            let skips = fm::get(C::Skip);
+            creation(&t, 0);
+            let mut steps = vec![mid_frame_of(&[&t], SCAN)];
+            let mut b = NONE;
+            view(&t, &mut b, 3, Path::Srv);
+            add_slot(&t);
+            steps.push(mid_frame_of(&[&t], SCAN + 2));
+            steps.push(full(&t, SWEEP + 8));
+            assert_eq!(fm::get(C::Skip), skips, "never skipped");
+            remove_slot(&t);
+            fm::force_skip(None);
+            follow_done(&t);
+            steps
+        };
+        let today: Vec<Vec<u32>> = vec![vec![0, 1, 2, 3], vec![], vec![]];
+        assert_eq!(run(true, Some(false)), today, "switch off: the creation view's texture uploads at once");
+        assert_eq!(run(true, None), today, "unset");
+        assert_eq!(run(false, Some(true)), today, "asked without MACBOX_TEX_FOLLOW_MIN: ignored");
+        assert_eq!(run(false, None), today);
+    }
+
+    #[test]
+    fn skip_unnamed_turning_gpu_written_before_the_upload_is_uploaded_by_the_next_drain() {
+        needs_bridge!("skip_unnamed_turning_gpu_written_before_the_upload_is_uploaded_by_the_next_drain");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        type Turn = fn(&Arc<MetalTexture>);
+        let turns: [(Turn, C, &str); 3] = [
+            (|t| note_unordered(t), C::FoundUav, "an unordered-access view"),
+            (|t| note_target(t), C::FoundTarget, "a render target"),
+            (|t| t.gpu_wrote(), C::FoundCopy, "a GPU write with no upload before"),
+        ];
+        for (turn, c, label) in turns {
+            let (t, _mem) = followed(512, 4, 1);
+            fm::force_skip(Some(true));
+            creation(&t, 0);
+            assert_eq!(mid_frame_of(&[&t], SCAN), [] as [u32; 0]);
+            let found = fm::get(c);
+            turn(&t);
+            assert_eq!(fm::get(c), found + 1, "{label}: found");
+            assert!(t.owed() && queued(&t), "{label}: owed its upload, queued");
+            assert_eq!(mid_frame_of(&[&t], SCAN + 2), [0, 1, 2, 3], "{label}: the next drain uploads it though GPU-written");
+            assert!(!t.owed(), "{label}: once");
+            assert!(mid_frame_of(&[&t], SCAN + 4).is_empty());
+            fm::force_skip(None);
+            follow_done(&t);
+        }
+    }
+
+    #[test]
+    fn skip_unnamed_an_owed_upload_is_not_left_out_by_a_drain_running_meanwhile() {
+        needs_bridge!("skip_unnamed_an_owed_upload_is_not_left_out_by_a_drain_running_meanwhile");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = followed(512, 4, 1);
+        fm::force_skip(Some(true));
+        creation(&t, 0);
+        assert_eq!(mid_frame_of(&[&t], SCAN), [] as [u32; 0]);
+        // A drain runs after the texture was queued as owed and before it
+        // is marked GPU-written (no slot names it: live 0).
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (t2, s2) = (t.clone(), seen.clone());
+        test_found_hook(Box::new(move || *s2.borrow_mut() = mid_frame_of(&[&t2], SCAN + 2)));
+        note_unordered(&t);
+        assert_eq!(*seen.borrow(), [0, 1, 2, 3], "the drain meanwhile uploads it, not leaves it out");
+        assert!(!t.owed() && t.tried.load(Ordering::Relaxed));
+        assert!(mid_frame_of(&[&t], SCAN + 4).is_empty());
+        fm::force_skip(None);
+        follow_done(&t);
+    }
+
+    #[test]
+    fn skip_unnamed_a_slot_cleared_before_the_upload_counts_cleared_not_named() {
+        needs_bridge!("skip_unnamed_a_slot_cleared_before_the_upload_counts_cleared_not_named");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, _mem) = followed(512, 4, 1);
+        fm::force_skip(Some(true));
+        let (named, cleared, skips) = (fm::get(C::Named), fm::get(C::Cleared), fm::get(C::Skip));
+        creation(&t, 0);
+        assert!(mid_frame_of(&[&t], SCAN).is_empty());
+        // Named, and the slot cleared again before any drain.
+        creation(&t, 3);
+        assert!(mid_frame_of(&[&t], SCAN + 2).is_empty(), "left out again");
+        assert_eq!(fm::get(C::Cleared), cleared + 1);
+        creation(&t, 3);
+        assert!(mid_frame_of(&[&t], SCAN + 4).is_empty());
+        assert_eq!(fm::get(C::Cleared), cleared + 1, "counted once");
+        assert_eq!((fm::get(C::Named), fm::get(C::Skip)), (named, skips + 1), "no upload: not named; one skip");
+        fm::force_skip(None);
+        follow_done(&t);
+    }
+
+    #[test]
+    fn skip_unnamed_dropped_never_uploaded_counts_dropped() {
+        needs_bridge!("skip_unnamed_dropped_never_uploaded_counts_dropped");
+        let _queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
+        let (t, mem) = followed(512, 4, 1);
+        fm::force_skip(Some(true));
+        creation(&t, 0);
+        assert!(mid_frame_of(&[&t], SCAN).is_empty());
+        let (dropped, bytes, want) = (fm::get(C::Dropped), fm::get(C::DroppedBytes), t.first_bytes().0);
+        follow_done(&t);
+        fm::force_skip(None);
+        drop(t);
+        drop(mem);
+        assert_eq!(fm::get(C::Dropped), dropped + 1);
+        assert_eq!(fm::get(C::DroppedBytes), bytes + want);
     }
 }
