@@ -757,7 +757,7 @@ impl MetalHeap {
             return;
         }
         let timed = crate::metal::queue::stats_timing_on();
-        let (changed, scanned) = if slots_n >= 32_768 && ranges.len() >= 8 {
+        let (changed, scanned) = if slots_n >= 8_192 && ranges.len() >= 8 {
             use rayon::prelude::*;
             let workers = rayon::current_num_threads().clamp(1, 6);
             let chunk = ranges.len().div_ceil(workers);
