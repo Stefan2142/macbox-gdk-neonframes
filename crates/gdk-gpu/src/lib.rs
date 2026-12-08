@@ -78,6 +78,9 @@ mod diag_uploads;
 // and the machine's memory per frame and per 5 s (always on, cheap).
 #[cfg(any(windows, test))]
 mod diag_mem;
+// mac: the heartbeat probe (`MACBOX_DIAG_HEARTBEAT=1`, default off).
+#[cfg(any(windows, test))]
+mod diag_heartbeat;
 // mac: per-frame caps on releases and evictions (switches, default off).
 #[cfg(any(windows, test))]
 mod mem_caps;

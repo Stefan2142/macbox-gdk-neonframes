@@ -133,6 +133,8 @@ fn make() -> Result<Metal, String> {
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::texback::announce();
+    // the heartbeat probe, only with MACBOX_DIAG_HEARTBEAT=1.
+    crate::diag_heartbeat::start();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -478,6 +480,8 @@ struct Presenting {
     /// mac: the memory side's counters at the last present and at
     /// the last 5-second line (`crate::diag_mem`).
     mem: MemDiag,
+    /// mac: the heartbeat probe's reader (`crate::diag_heartbeat`).
+    hb: crate::diag_heartbeat::Consumer,
 }
 
 /// mac: what [`crate::diag_mem`]'s fields are taken against.
@@ -607,6 +611,9 @@ impl Metal {
         }
         let _report = crate::diag_time::scope(crate::diag_time::Slot::PresentReport);
         let now = Instant::now();
+        // mac: the heartbeat probe's samples since the last present
+        // (`None`, one atomic load, without MACBOX_DIAG_HEARTBEAT=1).
+        let hb = crate::diag_heartbeat::take(&mut p.hb);
         // mac: the request log's present frame (one relaxed store).
         crate::diag_ds::presented(frame);
         let sums = frame_sums();
@@ -745,6 +752,7 @@ impl Metal {
             let (vm_mem, host, res, reap, ts) = mem_frame.unwrap_or_default();
             let vm = if vm.is_empty() { vm_mem } else { vm };
             report_later(Box::new(move || {
+                let hb = hb.map(|f| f.text());
                 let reap = crate::diag_mem::reap_text(&reap.0, &reap.1, ns_per_tick);
                 let tslow = crate::diag_mem::tslow_text(&ts.0, &ts.1);
                 let gaps = match &gaps {
@@ -786,6 +794,7 @@ impl Metal {
                     reap = %reap,
                     tslow = %tslow,
                     host = %host,
+                    hb = hb.as_ref().map(tracing::field::display),
                     "metal long frame"
                 );
             }));
@@ -832,6 +841,7 @@ impl Metal {
             let ts = memory::tslow_counts();
             let tslow = crate::diag_mem::tslow_text(&ts, &p.mem.ts_window);
             p.mem.ts_window = ts;
+            let hb = crate::diag_heartbeat::window_text(&mut p.hb);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -863,6 +873,7 @@ impl Metal {
                 reap = %reap_text,
                 tslow = %tslow,
                 xmem = %crate::diag_xmem::window_text(),
+                hb = hb.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {

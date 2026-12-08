@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 26
+#define ABI 28
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -7153,6 +7153,453 @@ static NTSTATUS task_events(void *p)
     return 0;
 }
 
+// heartbeat: begin (plain C: tools/macos/tests/heartbeat.sh compiles this block alone)
+// MACBOX_DIAG_HEARTBEAT=1, default off: the bridge half of
+// the "heartbeat" probe. The switch and the PE half are gdk-gpu's
+// diag_heartbeat.rs, which calls heartbeat_start; before that nothing here
+// runs, maps or allocates. One thread wakes every `period` and times, each on
+// memory the probe owns (four mappings of its own made at start; never the
+// title's or the layer's memory, no Metal object, no lock the layer or Wine
+// takes):
+//   R  mach_vm_region of its own one-page mapping: a map lookup, no page work
+//   P  mach_vm_protect of its own page, read-only and back on alternate wakes
+//   M  mprotect of another own page, likewise (the BSD call Wine makes)
+//   T  first touch of a fresh page: a 256-page pool written at 16 KiB steps
+//      and mapped anew (mmap MAP_FIXED, timed apart as `recycle`) after its
+//      last page, so every touch is one zero-fill fault (heartbeat.sh counts
+//      them; MADV_FREE_REUSABLE keeps the pages and gives no fault)
+//   S  a spin until 20 us have passed, on every 4th wake: how long it really
+//      took (time off the CPU inside it shows; the core's speed does not)
+//   L  how late the thread woke after the deadline it slept to (a critical
+//      kqueue timer, no coalescing slack)
+// This library is x86_64 (gdk-run.exe runs under Rosetta): every leg here
+// runs translated, M included; no leg in this process runs native arm64.
+// How to read a slow moment (VM-ZASTOJ.md section 5; W and Wl are the PE
+// side's VirtualProtect and its own wake lateness):
+//   kernel map lock      R, P and M rise together
+//   Wine's virtual lock  only W rises
+//   memory pressure      T rises (with compressions in vm=), R flat
+//   Rosetta              M rises with P flat (both translated here; measured
+//                        8.9x vs 1.3x under Rosetta, mechanism not established)
+//   scheduling           S and L (and Wl) rise
+//   GPU driver           everything flat
+// Samples go into a ring only the probe thread writes and only the present
+// reads (heartbeat_take). A full ring drops the NEW sample and counts it in
+// `dropped`; nothing is overwritten. The probe thread never allocates or logs.
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+enum { HB_R, HB_P, HB_M, HB_T, HB_S, HB_L, HB_LEGS };
+#define HB_PAGE 16384ull
+#define HB_POOL_PAGES 256ull
+#define HB_SPIN_NS 20000ull
+// S on every 4th wake only: 20 us on each wake alone would be 1% of a core
+// at 2 ms (measured: 35 us a wake with it, about 20 without).
+#define HB_SPIN_EVERY 4
+// The probe thread's QoS: DEFAULT, the class of the title's and Wine's
+// threads (none of them is raised; only the audio thread asks for more).
+// Lower (UTILITY/BACKGROUND) would put it on E-cores and measure its own
+// starvation; USER_INTERACTIVE would run it ahead of the threads it stands
+// in for, hiding the very waits S and L are for.
+#ifndef HB_QOS
+#define HB_QOS QOS_CLASS_DEFAULT
+#endif
+// One wake: its time (ns, the library's clock) and each leg's ns (saturated at 2^32-1).
+struct hb_sample {
+    uint64_t t;
+    uint32_t v[HB_LEGS];
+};
+struct hb {
+    uint64_t period_abs, period_ns, spin_abs, spin_ns, cap, start_ns;
+    struct hb_sample *ring, *copy;
+    uint32_t *scratch;
+    _Atomic uint64_t head, tail;
+    _Atomic uint64_t dropped, overruns, errors, recycles, recycle_max, stop;
+    char *r_page, *p_page, *m_page, *pool;
+    mach_timebase_info_data_t tb;
+    pthread_t th;
+    mach_port_t port;
+    int started, qos_got, kq;
+};
+static inline uint64_t hb_ns(const struct hb *h, uint64_t abs) { return abs * h->tb.numer / h->tb.denom; }
+static inline uint32_t hb_u32(uint64_t ns) { return ns > 0xffffffffull ? 0xffffffffu : (uint32_t)ns; }
+static volatile uint64_t hb_sink;
+static void hb_spin(uint64_t iters)
+{
+    uint64_t x = 0x9e3779b97f4a7c15ull ^ iters;
+    for (uint64_t i = 0; i < iters; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    hb_sink = x;
+}
+// A private mapping of its own, 16 KiB aligned, with its own VM tag (240 +
+// `tag`) so the kernel never merges it with a neighbour: each is one entry.
+static char *hb_map(uint64_t bytes, int tag)
+{
+    mach_vm_address_t a = 0;
+    bytes = (bytes + HB_PAGE - 1) & ~(HB_PAGE - 1);
+    if (mach_vm_map(mach_task_self(), &a, bytes, HB_PAGE - 1, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240 + tag),
+                    MEMORY_OBJECT_NULL, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_NONE) != KERN_SUCCESS)
+        return NULL;
+    return (char *)(uintptr_t)a;
+}
+static void hb_push(struct hb *h, const struct hb_sample *s)
+{
+    uint64_t hd = atomic_load_explicit(&h->head, memory_order_relaxed);
+    uint64_t tl = atomic_load_explicit(&h->tail, memory_order_acquire);
+    if (hd - tl >= h->cap) {
+        atomic_fetch_add_explicit(&h->dropped, 1, memory_order_relaxed);
+        return;
+    }
+    h->ring[hd & (h->cap - 1)] = *s;
+    atomic_store_explicit(&h->head, hd + 1, memory_order_release);
+}
+// The consumer (one thread at a time): every sample since the last drain,
+// oldest first, into `out` (room for `cap`); returns how many.
+static uint64_t hb_drain(struct hb *h, struct hb_sample *out)
+{
+    uint64_t tl = atomic_load_explicit(&h->tail, memory_order_relaxed);
+    uint64_t hd = atomic_load_explicit(&h->head, memory_order_acquire);
+    uint64_t n = hd - tl;
+    for (uint64_t i = 0; i < n; i++)
+        out[i] = h->ring[(tl + i) & (h->cap - 1)];
+    atomic_store_explicit(&h->tail, hd, memory_order_release);
+    return n;
+}
+static void *hb_loop(void *arg)
+{
+    struct hb *h = arg;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    pthread_setname_np("macbox_metal heartbeat");
+    mach_port_t task = mach_task_self();
+    uint64_t pool_at = 0, wakes = 0;
+    unsigned flip = 0;
+    uint64_t next = mach_absolute_time() + h->period_abs;
+    while (!atomic_load_explicit(&h->stop, memory_order_relaxed)) {
+        struct hb_sample s;
+        uint64_t now = mach_absolute_time(), late = 0;
+        if (now < next) {
+            // A one-shot critical timer: no coalescing slack (a plain
+            // mach_wait_until or nanosleep wakes 0.4-0.5 ms late here every
+            // time, which would bury L's signal).
+            struct kevent ev, out;
+            EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
+                   (intptr_t)hb_ns(h, next - now), NULL);
+            if (kevent(h->kq, &ev, 1, &out, 1, NULL) != 1) {
+                atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+                mach_wait_until(next);
+            }
+            now = mach_absolute_time();
+            late = now > next ? now - next : 0;
+        } else {
+            // The last wake's work ran past this deadline: no sleep, no lateness.
+            atomic_fetch_add_explicit(&h->overruns, 1, memory_order_relaxed);
+            next = now;
+        }
+        s.t = hb_ns(h, now);
+        s.v[HB_L] = hb_u32(hb_ns(h, late));
+        // S (every HB_SPIN_EVERY-th wake; 0 on the others): spin until 20 us
+        // have passed; any time off the CPU in between lengthens it.
+        uint64_t t0 = mach_absolute_time(), t1 = t0;
+        if (wakes++ % HB_SPIN_EVERY == 0) {
+            uint64_t spin_end = t0 + h->spin_abs;
+            do {
+                hb_spin(16);
+                t1 = mach_absolute_time();
+            } while (t1 < spin_end);
+        }
+        mach_vm_address_t ra = (mach_vm_address_t)(uintptr_t)h->r_page;
+        mach_vm_size_t rs = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(task, &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        uint64_t t2 = mach_absolute_time();
+        kern_return_t kp = mach_vm_protect(task, (mach_vm_address_t)(uintptr_t)h->p_page, HB_PAGE, FALSE,
+                                           flip ? VM_PROT_READ : VM_PROT_DEFAULT);
+        uint64_t t3 = mach_absolute_time();
+        int rc = mprotect(h->m_page, HB_PAGE, flip ? PROT_READ : (PROT_READ | PROT_WRITE));
+        uint64_t t4 = mach_absolute_time();
+        if (pool_at < HB_POOL_PAGES) {
+            ((volatile char *)h->pool)[pool_at * HB_PAGE] = 1;
+            pool_at++;
+        }
+        uint64_t t5 = mach_absolute_time();
+        s.v[HB_S] = hb_u32(hb_ns(h, t1 - t0));
+        s.v[HB_R] = hb_u32(hb_ns(h, t2 - t1));
+        s.v[HB_P] = hb_u32(hb_ns(h, t3 - t2));
+        s.v[HB_M] = hb_u32(hb_ns(h, t4 - t3));
+        s.v[HB_T] = hb_u32(hb_ns(h, t5 - t4));
+        if (kr != KERN_SUCCESS || ra != (mach_vm_address_t)(uintptr_t)h->r_page || kp != KERN_SUCCESS || rc != 0)
+            atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+        hb_push(h, &s);
+        flip ^= 1;
+        if (pool_at == HB_POOL_PAGES) {
+            uint64_t r0 = mach_absolute_time();
+            void *m = mmap(h->pool, HB_POOL_PAGES * HB_PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED,
+                           VM_MAKE_TAG(244), 0);
+            uint64_t rn = hb_ns(h, mach_absolute_time() - r0);
+            atomic_fetch_add_explicit(&h->recycles, 1, memory_order_relaxed);
+            uint64_t prev = atomic_load_explicit(&h->recycle_max, memory_order_relaxed);
+            if (rn > prev) atomic_store_explicit(&h->recycle_max, rn, memory_order_relaxed);
+            if (m == (void *)h->pool) {
+                pool_at = 0;
+            } else {
+                // The pool is gone: T stays 0 from here on, counted once.
+                atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+                pool_at = HB_POOL_PAGES + 1;
+            }
+        }
+        next += h->period_abs;
+    }
+    return NULL;
+}
+// Maps its memory, calibrates S and starts the thread; 0 with `err` set on failure.
+static int hb_start(struct hb *h, uint64_t period_us, char *err, size_t errlen)
+{
+    if (h->started) return 1;
+    mach_timebase_info(&h->tb);
+    h->period_ns = period_us * 1000ull;
+    h->period_abs = h->period_ns * h->tb.denom / h->tb.numer;
+    // A ring of at least 16 s of samples (power of two, 1024..1M).
+    uint64_t want = 16000000000ull / h->period_ns;
+    h->cap = 1024;
+    while (h->cap < want && h->cap < (1ull << 20)) h->cap <<= 1;
+    h->ring = (struct hb_sample *)hb_map(h->cap * sizeof(struct hb_sample), 0);
+    h->copy = (struct hb_sample *)hb_map(h->cap * sizeof(struct hb_sample), 0);
+    h->scratch = (uint32_t *)hb_map(h->cap * sizeof(uint32_t), 0);
+    h->r_page = hb_map(HB_PAGE, 1);
+    h->p_page = hb_map(HB_PAGE, 2);
+    h->m_page = hb_map(HB_PAGE, 3);
+    h->pool = hb_map(HB_POOL_PAGES * HB_PAGE, 4);
+    if (!h->ring || !h->copy || !h->scratch || !h->r_page || !h->p_page || !h->m_page || !h->pool) {
+        snprintf(err, errlen, "heartbeat: no memory of its own");
+        return 0;
+    }
+    // Resident before the first sample: R looks up a mapped page, P and M change a present one.
+    hb_sink += *(volatile char *)h->r_page;
+    *(volatile char *)h->p_page = 1;
+    *(volatile char *)h->m_page = 1;
+    h->kq = kqueue();
+    if (h->kq < 0) {
+        snprintf(err, errlen, "heartbeat: no kqueue");
+        return 0;
+    }
+    h->spin_ns = HB_SPIN_NS;
+    h->spin_abs = HB_SPIN_NS * h->tb.denom / h->tb.numer;
+    h->start_ns = hb_ns(h, mach_absolute_time());
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_set_qos_class_np(&attr, HB_QOS, 0);
+    int rc = pthread_create(&h->th, &attr, hb_loop, h);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        snprintf(err, errlen, "heartbeat: no thread (%d)", rc);
+        return 0;
+    }
+    h->port = pthread_mach_thread_np(h->th);
+    qos_class_t got = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    pthread_get_qos_class_np(h->th, &got, &rel);
+    h->qos_got = (int)got;
+    h->started = 1;
+    return 1;
+}
+// The probe thread's processor time so far (user + system, ns).
+static int hb_cpu_ns(const struct hb *h, uint64_t *ns)
+{
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+    if (!h->started || thread_info(h->port, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) return 0;
+    *ns = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000000ull
+        + ((uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds) * 1000ull;
+    return 1;
+}
+// The k-th smallest of a[0..n) (0-based; reorders a).
+static uint32_t hb_select(uint32_t *a, int64_t n, int64_t k)
+{
+    int64_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        uint32_t pivot = a[lo + (hi - lo) / 2];
+        int64_t i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i <= j) {
+                uint32_t x = a[i];
+                a[i] = a[j];
+                a[j] = x;
+                i++;
+                j--;
+            }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else return a[k];
+    }
+    return a[k];
+}
+// p99 by nearest rank: the ceil(0.99 n)-th smallest (for n < 100 that is the max).
+static inline int64_t hb_p99_rank(int64_t n) { return (99 * n + 99) / 100 - 1; }
+// Per leg the max and p99 of n samples, and the worst single sample: the
+// one that rose most above its own leg's minimum in these samples (so the
+// timers' slack in L, or S's 20 us, never wins by itself): its leg, ns, rise
+// and time. `scratch` has room for n. S counts only the wakes that spun
+// (`n_s`; S is 0 on the others).
+struct hb_stats {
+    uint64_t n, n_s, max[HB_LEGS], p99[HB_LEGS], worst_leg, worst_ns, worst_rise, worst_t;
+};
+static void hb_stats(const struct hb_sample *s, uint64_t n, uint32_t *scratch, struct hb_stats *o)
+{
+    int found = 0;
+    memset(o, 0, sizeof(*o));
+    o->n = n;
+    for (int leg = 0; leg < HB_LEGS; leg++) {
+        uint32_t mx = 0, mn = UINT32_MAX;
+        uint64_t k = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            uint32_t v = s[i].v[leg];
+            if (leg == HB_S && v == 0) continue;
+            scratch[k++] = v;
+            if (v > mx) mx = v;
+            if (v < mn) mn = v;
+        }
+        for (uint64_t i = 0; i < n && k; i++) {
+            uint32_t v = s[i].v[leg];
+            if (leg == HB_S && v == 0) continue;
+            if (!found || v - mn > o->worst_rise) {
+                found = 1;
+                o->worst_rise = v - mn;
+                o->worst_ns = v;
+                o->worst_leg = (uint64_t)leg;
+                o->worst_t = s[i].t;
+            }
+        }
+        if (leg == HB_S) o->n_s = k;
+        o->max[leg] = mx;
+        o->p99[leg] = k ? hb_select(scratch, (int64_t)k, hb_p99_rank((int64_t)k)) : 0;
+    }
+}
+// heartbeat: end
+
+// 21-23: the heartbeat probe (block above; gdk-gpu diag_heartbeat.rs).
+static struct hb heartbeat;
+// The take's last totals (for per-frame deltas) and the longest
+// currentAllocatedSize read (only the present calls the take).
+static uint64_t hb_last_dropped, hb_last_overruns, hb_last_errors;
+static _Atomic uint64_t hb_gcur_max_ns;
+struct heartbeat_start_args {
+    u64 period_us, ok, cap, spin_ns, spin_every, qos_asked, qos_got, page, pool_pages, translated;
+    char err[128];
+};
+static NTSTATUS heartbeat_start(void *p)
+{
+    struct heartbeat_start_args *a = p;
+    a->ok = (u64)hb_start(&heartbeat, a->period_us, a->err, sizeof(a->err));
+    a->cap = heartbeat.cap;
+    a->spin_ns = heartbeat.spin_ns;
+    a->spin_every = HB_SPIN_EVERY;
+    a->qos_asked = HB_QOS;
+    a->qos_got = (u64)heartbeat.qos_got;
+    a->page = HB_PAGE;
+    a->pool_pages = HB_POOL_PAGES;
+    int translated = 0;
+    size_t tl = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &tl, NULL, 0) != 0) translated = 0;
+    a->translated = (u64)translated;
+    return 0;
+}
+// The samples since the last take (a frame; `n_s` of them with S): per leg
+// max and p99 (ns), the worst single sample (hb_stats: leg, ns, its rise
+// above its leg's minimum, wall-clock ns, ns before this call), the ring's
+// drops, overruns and errors since the last take, and
+// MTLDevice.currentAllocatedSize with the time its read took.
+struct heartbeat_take_args {
+    u64 ok, n, n_s, max[HB_LEGS], p99[HB_LEGS], worst_leg, worst_ns, worst_rise, worst_wall_ns, worst_ago_ns;
+    u64 dropped, overruns, errors, gcur, gcur_ns;
+};
+static NTSTATUS heartbeat_take(void *p)
+{
+    struct heartbeat_take_args *a = p;
+    memset(a, 0, sizeof(*a));
+    if (!heartbeat.started) return 0;
+    struct hb_stats st;
+    uint64_t n = hb_drain(&heartbeat, heartbeat.copy);
+    hb_stats(heartbeat.copy, n, heartbeat.scratch, &st);
+    a->n = n;
+    a->n_s = st.n_s;
+    for (int leg = 0; leg < HB_LEGS; leg++) {
+        a->max[leg] = st.max[leg];
+        a->p99[leg] = st.p99[leg];
+    }
+    uint64_t mono = hb_ns(&heartbeat, mach_absolute_time());
+    uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
+    if (n) {
+        a->worst_leg = st.worst_leg;
+        a->worst_ns = st.worst_ns;
+        a->worst_rise = st.worst_rise;
+        a->worst_ago_ns = mono > st.worst_t ? mono - st.worst_t : 0;
+        a->worst_wall_ns = wall - a->worst_ago_ns;
+    }
+    uint64_t d = atomic_load_explicit(&heartbeat.dropped, memory_order_relaxed);
+    uint64_t o = atomic_load_explicit(&heartbeat.overruns, memory_order_relaxed);
+    uint64_t e = atomic_load_explicit(&heartbeat.errors, memory_order_relaxed);
+    a->dropped = d - hb_last_dropped;
+    a->overruns = o - hb_last_overruns;
+    a->errors = e - hb_last_errors;
+    hb_last_dropped = d;
+    hb_last_overruns = o;
+    hb_last_errors = e;
+    if (device) {
+        uint64_t g0 = mach_absolute_time();
+        a->gcur = (u64)device.currentAllocatedSize;
+        a->gcur_ns = hb_ns(&heartbeat, mach_absolute_time() - g0);
+        if (a->gcur_ns > atomic_load_explicit(&hb_gcur_max_ns, memory_order_relaxed))
+            atomic_store_explicit(&hb_gcur_max_ns, a->gcur_ns, memory_order_relaxed);
+    }
+    a->ok = 1;
+    return 0;
+}
+// The probe's own cost so far: its thread's processor time, how long it has
+// run, samples taken and drained, drops, overruns, errors, pool remaps and
+// the longest, the longest currentAllocatedSize read. Any thread may call it.
+struct heartbeat_cost_args {
+    u64 ok, cpu_ns, run_ns, samples, drained, dropped, overruns, errors, recycles, recycle_max_ns, gcur_max_ns;
+};
+static NTSTATUS heartbeat_cost(void *p)
+{
+    struct heartbeat_cost_args *a = p;
+    memset(a, 0, sizeof(*a));
+    if (!heartbeat.started || !hb_cpu_ns(&heartbeat, &a->cpu_ns)) return 0;
+    a->run_ns = hb_ns(&heartbeat, mach_absolute_time()) - heartbeat.start_ns;
+    a->samples = atomic_load_explicit(&heartbeat.head, memory_order_acquire);
+    a->drained = atomic_load_explicit(&heartbeat.tail, memory_order_relaxed);
+    a->dropped = atomic_load_explicit(&heartbeat.dropped, memory_order_relaxed);
+    a->overruns = atomic_load_explicit(&heartbeat.overruns, memory_order_relaxed);
+    a->errors = atomic_load_explicit(&heartbeat.errors, memory_order_relaxed);
+    a->recycles = atomic_load_explicit(&heartbeat.recycles, memory_order_relaxed);
+    a->recycle_max_ns = atomic_load_explicit(&heartbeat.recycle_max, memory_order_relaxed);
+    a->gcur_max_ns = atomic_load_explicit(&hb_gcur_max_ns, memory_order_relaxed);
+    a->ok = 1;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -7175,6 +7622,9 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     set_thread_qos,
     thread_cpu,
     task_events,
+    heartbeat_start,
+    heartbeat_take,
+    heartbeat_cost,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

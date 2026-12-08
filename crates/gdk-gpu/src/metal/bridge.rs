@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 26;
+pub(crate) const ABI: u64 = 28;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +48,77 @@ pub(crate) enum Call {
     ThreadQos = 18,
     ThreadCpu = 19,
     TaskEvents = 20,
+    /// the heartbeat probe (`crate::diag_heartbeat`).
+    HeartbeatStart = 21,
+    HeartbeatTake = 22,
+    HeartbeatCost = 23,
+}
+
+/// `crate::diag_heartbeat`: the bridge's legs, in its `HB_*` order
+/// (R, P, M, T, S, L).
+pub(crate) const HB_LEGS: usize = 6;
+
+/// Starts the bridge's heartbeat thread (`heartbeat_start`): the period in;
+/// out what it chose (ring samples, S's ns and every how many wakes it
+/// spins, the QoS class asked and got, the page and pool sizes, whether the
+/// process runs under Rosetta).
+#[repr(C)]
+pub(crate) struct HeartbeatStartArgs {
+    pub(crate) period_us: u64,
+    pub(crate) ok: u64,
+    pub(crate) cap: u64,
+    pub(crate) spin_ns: u64,
+    pub(crate) spin_every: u64,
+    pub(crate) qos_asked: u64,
+    pub(crate) qos_got: u64,
+    pub(crate) page: u64,
+    pub(crate) pool_pages: u64,
+    pub(crate) translated: u64,
+    pub(crate) err: [u8; 128],
+}
+
+/// The bridge legs' samples since the last take (`heartbeat_take`; `n_s`
+/// of them with S): per leg max and p99 (ns), the worst single sample (leg,
+/// ns, its rise above its leg's minimum, wall-clock ns, ns before the call),
+/// drops, overruns and errors since the last take,
+/// `MTLDevice.currentAllocatedSize` and its read's ns.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HeartbeatTakeArgs {
+    pub(crate) ok: u64,
+    pub(crate) n: u64,
+    pub(crate) n_s: u64,
+    pub(crate) max: [u64; HB_LEGS],
+    pub(crate) p99: [u64; HB_LEGS],
+    pub(crate) worst_leg: u64,
+    pub(crate) worst_ns: u64,
+    pub(crate) worst_rise: u64,
+    pub(crate) worst_wall_ns: u64,
+    pub(crate) worst_ago_ns: u64,
+    pub(crate) dropped: u64,
+    pub(crate) overruns: u64,
+    pub(crate) errors: u64,
+    pub(crate) gcur: u64,
+    pub(crate) gcur_ns: u64,
+}
+
+/// The bridge probe's cost so far (`heartbeat_cost`): its thread's CPU, how
+/// long it has run, samples taken and drained, drops, overruns, errors, pool
+/// remaps and the longest, the longest `currentAllocatedSize` read.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HeartbeatCostArgs {
+    pub(crate) ok: u64,
+    pub(crate) cpu_ns: u64,
+    pub(crate) run_ns: u64,
+    pub(crate) samples: u64,
+    pub(crate) drained: u64,
+    pub(crate) dropped: u64,
+    pub(crate) overruns: u64,
+    pub(crate) errors: u64,
+    pub(crate) recycles: u64,
+    pub(crate) recycle_max_ns: u64,
+    pub(crate) gcur_max_ns: u64,
 }
 
 /// The calling thread's processor time (`thread_cpu`): user + system, ns.
@@ -580,6 +651,11 @@ pub(crate) struct Bridge {
 }
 
 static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
+
+/// The library once loaded (`crate::diag_heartbeat`'s start); `None` before.
+pub(crate) fn shared() -> Option<Bridge> {
+    SHARED.get().copied()
+}
 
 /// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
 /// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
