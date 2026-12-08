@@ -105,6 +105,8 @@ pub fn run(
     let image = gdk_loader::load(&prepared, &images)?;
     drop(prepared);
     gdk_hle::runtime::set_main_image(image.base());
+    // mac: the title image for the XMem call-site counts (gdk_gpu::diag_maps).
+    gdk_gpu::diag_maps::set_image(image.base() as u64, u64::from(image.info().size_of_image));
     gdk_hle::runtime::set_image_path(image.base(), exe);
     println!(
         "mapped at      {:#x} (preferred {:#x})",

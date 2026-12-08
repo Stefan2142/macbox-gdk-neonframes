@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 22;
+pub(crate) const ABI: u64 = 23;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -47,6 +47,7 @@ pub(crate) enum Call {
     ArchiveStats = 17,
     ThreadQos = 18,
     ThreadCpu = 19,
+    TaskEvents = 20,
 }
 
 /// The calling thread's processor time (`thread_cpu`): user + system, ns.
@@ -75,6 +76,30 @@ pub(crate) fn thread_cpu_ns() -> Option<u64> {
     // SAFETY: the entry's struct; the library's ABI was checked at init.
     let status = unsafe { bridge.call(Call::ThreadCpu, &mut a) };
     (status == 0 && a.ok != 0).then_some(a.ns)
+}
+
+/// mac: the process's and the machine's VM counters (`task_events`): the
+/// process's faults, pageins, cow_faults, csw (`task_info(TASK_EVENTS_INFO)`,
+/// 32-bit counters), the machine's pageins, decompressions, compressions,
+/// swapins (`host_statistics64(HOST_VM_INFO64)`); `ok` bit 0 / 1: each read.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TaskEventsArgs {
+    pub(crate) v: [u64; 8],
+    pub(crate) ok: u64,
+}
+
+/// mac: [`TaskEventsArgs`]'s counters now (`crate::diag_step`'s `vm=`), if
+/// both reads worked; `None` before the Metal backend started.
+pub(crate) fn task_events() -> Option<[u64; 8]> {
+    if !ABI_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let bridge = SHARED.get()?;
+    let mut a = TaskEventsArgs::default();
+    // SAFETY: the entry's struct; the library's ABI was checked at init.
+    let status = unsafe { bridge.call(Call::TaskEvents, &mut a) };
+    (status == 0 && a.ok == 3).then_some(a.v)
 }
 
 /// Request to set the calling Darwin thread's QoS class and optional Mach
@@ -192,6 +217,55 @@ pub(crate) struct PresentArgs {
     pub(crate) slow_lost: u64,
     /// Kind, end (library ns), length (ns), Darwin thread id.
     pub(crate) slow: [[u64; 4]; SLOW_OUT],
+    /// mac: this call's parts in ns ([`PRESENT_PHASES`]' slots).
+    pub(crate) ph: [u64; 7],
+}
+
+/// mac: the slots of [`PresentArgs::ph`], in order.
+pub(crate) const PRESENT_PHASES: [crate::diag_time::Slot; 7] = {
+    use crate::diag_time::Slot::*;
+    [
+        PresentBridgeLock,
+        PresentBridgeDrawable,
+        PresentBridgeCbNew,
+        PresentBridgeResLock,
+        PresentBridgeResCommit,
+        PresentBridgeMfx,
+        PresentBridgeCbCommit,
+    ]
+};
+
+/// mac: the slots of [`SubmitArgs::ph`], in order.
+pub(crate) const SUBMIT_PHASES: [crate::diag_time::Slot; 12] = {
+    use crate::diag_time::Slot::*;
+    [
+        SwBatchCommitLock,
+        SwBatchCommitCbNew,
+        SwBatchCommitResLock,
+        SwBatchCommitResCommit,
+        SwBatchCommitDraw,
+        SwBatchCommitDispatch,
+        SwBatchCommitIndirect,
+        SwBatchCommitCopy,
+        SwBatchCommitPass,
+        SwBatchCommitState,
+        SwBatchCommitUpscale,
+        SwBatchCommitCbCommit,
+    ]
+};
+
+/// mac: a bridge call's parts (ns) into their timer slots (with
+/// the timers on; one call each with a part above 0).
+pub(crate) fn add_phases(slots: &[crate::diag_time::Slot], ns: &[u64]) {
+    if !crate::diag_time::on() {
+        return;
+    }
+    let npt = crate::diag_time::ns_per_tick();
+    for (&slot, &v) in slots.iter().zip(ns) {
+        if v != 0 {
+            crate::diag_time::add_ticks(slot, ((v as f64 / npt) as u64).max(1));
+        }
+    }
 }
 
 /// mac: the library's timed call kinds, in its `BT_*` order.
@@ -214,8 +288,22 @@ pub(crate) const CALL_NAMES: [&str; CALL_KINDS] = [
     "archive_save",
     "res_commit_eager_main",
     "res_commit_eager_wraps",
+    // the submit and present calls' parts (metal-bridge.sh `BT_SUBMIT`..).
+    "submit",
+    "submit_lock",
+    "present",
+    "present_lock",
+    "cb_new",
+    "res_lock",
+    "k_draw",
+    "k_dispatch",
+    "k_indirect",
+    "k_copy",
+    "k_pass",
+    "k_state",
+    "k_upscale",
 ];
-pub(crate) const CALL_KINDS: usize = 18;
+pub(crate) const CALL_KINDS: usize = 31;
 /// Slow calls handed out per present at most (`BT_SLOW_OUT`).
 pub(crate) const SLOW_OUT: usize = 16;
 
@@ -355,6 +443,8 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// mac: this call's parts in ns ([`SUBMIT_PHASES`]' slots).
+    pub(crate) ph: [u64; 12],
 }
 
 #[repr(C)]

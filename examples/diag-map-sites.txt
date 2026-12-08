@@ -1,0 +1,8 @@
+# Named call sites for MACBOX_DIAG_MAP_SITES (crates/gdk-gpu/src/diag_maps.rs).
+# Made-up values: no real title build has these call sites. Format:
+# docs/title-build-data.md.
+#
+# <name> <first call RVA> [<last call RVA>]
+alpha   0x101a20
+beta    0x102b40
+gamma   0x103c60 0x103cc0

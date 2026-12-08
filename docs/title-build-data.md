@@ -1,9 +1,35 @@
 # Data tied to a title build
 
-A diagnostic reads its per-build data from a file outside the source tree.
+Two diagnostics read their per-build data from files outside the source tree.
 Data tied to a specific title build is not part of this repository. This page
-describes the file format; `examples/` holds an example with made-up values.
-Everything except these measurements works without the file.
+describes the two file formats; `examples/` holds one example of each, with
+made-up values. Everything except these measurements works without the files.
+
+## Call-site table: `MACBOX_DIAG_MAP_SITES=<file>`
+
+With the stopwatch timers on (`MACBOX_METAL_STATS=1`), XMem's
+`XMemMapPhysicalPages` and `XMemMapPhysicalPagesScatter` calls are counted by
+the call site in the title image that made them (`maps=[...]` in the long-frame
+line and in the 5-second "metal diag timers" line,
+`crates/gdk-gpu/src/diag_maps.rs`). The file names those sites:
+
+```text
+# comment
+<name> <first call RVA> [<last call RVA>]
+```
+
+- One site per line; `#` starts a comment; blank lines are skipped.
+- RVAs are hex (`0x` optional) and name the call instruction, relative to the
+  image base. With a last RVA, every call instruction in `[first, last]`
+  counts under the name.
+- At most 16 sites. `other` and `host` are reserved. A line that does not
+  parse is left out, and one warning gives the number of such lines.
+- A POSIX path (`/...`) is taken as `Z:\...`.
+
+Without the file every call from the image counts under `other`, and `top=`
+shows the commonest raw call-site RVAs (`i+0x<rva>:<calls>`).
+
+Example: [`examples/diag-map-sites.txt`](../examples/diag-map-sites.txt).
 
 ## Title hooks: `MACBOX_TITLE_HOOKS_SPEC=<file>`
 

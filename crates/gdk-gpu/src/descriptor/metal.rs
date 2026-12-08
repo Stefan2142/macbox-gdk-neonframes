@@ -168,6 +168,11 @@ struct SlotMeta {
     /// liveness/eviction validation when `wrap_id == 0 && missed_va == 0`.
     cache_owner: Option<Arc<crate::metal::texture::MetalTexture>>,
     cache_sampler: bool,
+    /// mac: the caller (`crate::diag_uploads::via` source: heap scan,
+    /// descriptor write, other) and whether the view came through
+    /// `View::Placed`, for the view-mip events only.
+    via: u8,
+    placed: bool,
 }
 
 /// Direct-indexed sharded cache of resolved wrap-independent Metal descriptor
@@ -839,7 +844,7 @@ impl MetalHeap {
                 let _building = crate::diag_time::read_held(&crate::metal::memory::BUILDING, crate::diag_time::Slot::LockBuildingR, crate::diag_time::Slot::HoldBuildingR, crate::diag_time::Slot::HoldBuildingRDescSync, crate::diag_time::locks::BUILDING_R);
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
                 let sid = (idx as usize >> 8) & (SLOT_LOCKS - 1);
-                let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+                let mut stripe = crate::diag_time::lock(&self.slot_locks[sid], crate::diag_time::Slot::DescStripeWait);
                 // SAFETY: the caller verified the page containing `handle` is mapped.
                 let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
                 let key = u64::from(generation) << 32 | u64::from(i);
@@ -877,7 +882,7 @@ impl MetalHeap {
                     forgot_before = super::views_forgot();
                     let view = view_at(i, generation);
                     let epoch_before = crate::metal::memory::wrap_epoch();
-                    let (d, n, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, view, epoch_before);
+                    let (d, n, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, view, epoch_before, crate::diag_uploads::via::SYNC);
                     drop_item = d;
                     if let Some(c) = cached {
                         if kind == 0 {
@@ -921,7 +926,7 @@ impl MetalHeap {
                 while end_pos < changed.len() && ((changed[end_pos].0 as usize >> 8) & (SLOT_LOCKS - 1)) == sid {
                     end_pos += 1;
                 }
-                let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+                let mut stripe = crate::diag_time::lock(&self.slot_locks[sid], crate::diag_time::Slot::DescStripeWait);
                 stripe_live.clear();
                 batch_keys.clear();
                 for &(idx, handle) in &changed[pos..end_pos] {
@@ -1019,7 +1024,7 @@ impl MetalHeap {
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key, i, generation), pin) in stripe_live.iter().copied().zip(pins) {
                         let (drop_item, use_item, cached) =
-                            self.write_view_in_stripe(&mut stripe, idx, key, generation, pin, epoch_before);
+                            self.write_view_in_stripe(&mut stripe, idx, key, generation, pin, epoch_before, crate::diag_uploads::via::SYNC);
                         if let Some(d) = drop_item {
                             drops.push(d);
                         }
@@ -1310,6 +1315,7 @@ impl MetalHeap {
         generation: u32,
         view: Option<super::ViewPin>,
         epoch_before: u64,
+        via: u8,
     ) -> (
         Option<(
             Option<super::ViewPin>,
@@ -1324,7 +1330,7 @@ impl MetalHeap {
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let mut meta = SlotMeta::default();
+        let mut meta = SlotMeta { via, ..SlotMeta::default() };
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
             None => unwritten(self.sampler),
@@ -1502,7 +1508,7 @@ impl MetalHeap {
         let frame = crate::frame::current();
         let drop_item = {
             let _building = crate::diag_time::read_held(&crate::metal::memory::BUILDING, crate::diag_time::Slot::LockBuildingR, crate::diag_time::Slot::HoldBuildingR, crate::diag_time::Slot::HoldBuildingRDescMirror, crate::diag_time::locks::BUILDING_R);
-            let mut stripe = self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+            let mut stripe = crate::diag_time::lock(&self.slot_locks[(index as usize >> 8) & (SLOT_LOCKS - 1)], crate::diag_time::Slot::DescStripeWait);
             // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
             // SAFETY: the caller passes a descriptor slot in title memory.
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
@@ -1529,7 +1535,7 @@ impl MetalHeap {
                 forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
                 let epoch_before = crate::metal::memory::wrap_epoch();
-                let (d, n, cached) = self.write_view_in_stripe(&mut stripe, index, key, generation, view, epoch_before);
+                let (d, n, cached) = self.write_view_in_stripe(&mut stripe, index, key, generation, view, epoch_before, crate::diag_uploads::via::MIRROR);
                 if let Some(c) = cached {
                     if kind == 0 {
                         cache_insert.push((i, c));
@@ -1999,7 +2005,10 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 null_view(desc[..10].try_into().ok(), *unordered)
             } else {
                 match super::host::placed_texture(view) {
-                    Some(v) => entry(&v, sampler, meta),
+                    Some(v) => {
+                        meta.placed = true;
+                        entry(&v, sampler, meta)
+                    }
                     None => {
                         note_placed_miss(resource, desc);
                         null_view(desc[..10].try_into().ok(), *unordered)
@@ -2256,8 +2265,17 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
             && t.format == format::mtl::R32_UINT
             && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
     };
+    // mac: the view-mip events' path (`crate::diag_uploads::via`).
+    let via = if meta.via == 0 { crate::diag_uploads::via::OTHER } else { meta.via };
     let Some(d) = desc else {
-        crate::metal::texture::note_viewed_mip(&t, 0);
+        crate::metal::texture::note_viewed_mip_from(&t, 0, || crate::metal::texture::ViewNote {
+            dim: 0,
+            md: 0,
+            mips: t.mips,
+            lod: None,
+            words: None,
+            via: via | crate::diag_uploads::via::DEFAULT,
+        });
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
         if format != t.format || swizzle != 0 {
@@ -2311,7 +2329,26 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
-    crate::metal::texture::note_viewed_mip(&t, level);
+    crate::metal::texture::note_viewed_mip_from(&t, level, || {
+        use crate::diag_uploads::via as v;
+        // The clamp word by dimension, as `min_lod_bits` below reads it.
+        let w = &d[4..];
+        let lod = (!unordered).then(|| match dimension {
+            2 | 8 | 9 => w[2],
+            4 => w[3],
+            3 | 10 => w[4],
+            5 => w[5],
+            _ => 0,
+        });
+        crate::metal::texture::ViewNote {
+            dim: dimension.min(254) as u8,
+            md: level,
+            mips: levels,
+            lod: lod.map(f32::from_bits),
+            words: Some([d[4], d[5], d[7]]),
+            via: via | if unordered { v::UAV } else if meta.placed { v::PLACED } else { v::SRV },
+        }
+    });
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
     let avail = max_slices.saturating_sub(slice).max(1);

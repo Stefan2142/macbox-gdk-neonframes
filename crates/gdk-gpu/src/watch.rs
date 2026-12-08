@@ -500,6 +500,8 @@ fn hold_start(write: bool) -> (u64, Writer) {
 
 /// A protection call `f`, timed and counted ([`TIMES`]).
 fn timed_protect(f: impl FnOnce() -> bool) -> bool {
+    // mac: per call, for the slow steps' phases (`watch.protect`).
+    let _t = crate::diag_time::phase(crate::diag_time::Slot::WatchProtect);
     let started = std::time::Instant::now();
     let done = f();
     TIMES[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -742,6 +744,7 @@ fn page_lock(stripe: usize) -> StripeLock {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::WatchStripePageWait);
             let started = std::time::Instant::now();
             let g = PAGE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
             let us = waited_for_guards(started);
@@ -801,6 +804,8 @@ struct Held {
     /// (none in the fault handler: nothing of that runs there).
     held_before: u8,
     probe: Option<crate::diag_gap::HoldProbe>,
+    /// mac: the slow-step probe (`MACBOX_DIAG_STEPS`).
+    slow: Option<crate::diag_step::Probe>,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
@@ -840,6 +845,7 @@ fn guards() -> Held {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::LockGuardW);
             let started = std::time::Instant::now();
             let w = crate::diag_time::wait_begin(crate::diag_trace::lock::GUARD, 0, None);
             let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
@@ -860,6 +866,8 @@ fn guards() -> Held {
     } else {
         (0, None)
     };
+    // mac: the slow-step probe, outside the fault handler.
+    let slow = if probe.is_some() { crate::diag_step::begin(hold_ticks) } else { None };
     let mut held = Held {
         guard: Some(guard),
         hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
@@ -868,12 +876,14 @@ fn guards() -> Held {
         writer,
         held_before,
         probe,
+        slow,
         #[cfg(feature = "diagnostics")]
         since: std::time::Instant::now(),
         #[cfg(feature = "diagnostics")]
         line: caller_line,
     };
     if OPENED.swap(false, AcqRel) {
+        let _t = crate::diag_time::phase(crate::diag_time::Slot::WatchGuardsDrain);
         for slot in &OPENED_UNDER_LOCK {
             let page = slot.swap(0, AcqRel);
             if page != 0 {
@@ -954,6 +964,7 @@ fn guards_read() -> Look {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::LockGuardR);
             let started = std::time::Instant::now();
             let w = crate::diag_time::wait_begin(crate::diag_trace::lock::GUARD, 3, None);
             let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
@@ -1002,13 +1013,15 @@ impl Drop for Held {
         record_guard_hold(self.hold_line, true, self.hold_since);
         if self.hold_ticks != 0 {
             use crate::diag_time::{Slot, add_ticks, now};
-            let held = now().saturating_sub(self.hold_ticks);
-            add_ticks(Slot::HoldGuardW, held);
+            let end = now();
+            let held = end.saturating_sub(self.hold_ticks);
             let site = match self.writer {
                 Writer::Remapped => Slot::HoldGuardWRemapped,
                 Writer::Fault => Slot::HoldGuardWFault,
                 Writer::Other => Slot::HoldGuardWOther,
             };
+            crate::diag_step::end(self.slow.take(), crate::diag_step::Kind::Hold, site, end);
+            add_ticks(Slot::HoldGuardW, held);
             add_ticks(site, held);
             if crate::diag_trace::on() {
                 let guard = crate::diag_trace::lock::GUARD;
@@ -1447,6 +1460,7 @@ fn open_free_pages_by_stripe(free: &[usize]) {
     for (stripe, spages) in group_by_stripe(free) {
         let _pl = page_lock(stripe);
         let to_open: Vec<usize> = {
+            let _t = crate::diag_time::phase(crate::diag_time::Slot::WatchStripeGuard);
             let mut g = guards();
             let mut out = Vec::new();
             for &page in &spages {
@@ -1480,6 +1494,7 @@ fn open_pages_by_stripe(pages: &[usize], remark: bool, save: bool) {
     for (stripe, spages) in group_by_stripe(pages) {
         let _pl = page_lock(stripe);
         let to_open: Vec<usize> = {
+            let _t = crate::diag_time::phase(crate::diag_time::Slot::WatchStripeGuard);
             let mut g = guards();
             let mut out = Vec::new();
             for &page in &spages {
@@ -1518,6 +1533,7 @@ fn open_ranges_with_mask(
             let s = word_idx * 64 + bit;
             let _pl = page_lock(s);
             let to_open: Vec<usize> = {
+                let _t = crate::diag_time::phase(crate::diag_time::Slot::WatchStripeGuard);
                 let mut g = guards();
                 let mut out = Vec::new();
                 for &(first, last) in ranges {
@@ -1619,8 +1635,14 @@ impl Tracked {
         if trackers.is_empty() {
             return;
         }
+        // mac: the whole call is a slow-step probe; its parts are timed.
+        use crate::diag_time::{Slot, phase as scope};
+        let _whole = crate::diag_time::probed_with(Slot::WatchDropMany, trackers.len() as u64);
         let free = {
+            let taking = scope(Slot::WatchDropManyGuards);
             let mut g = guards();
+            drop(taking);
+            let _holders = scope(Slot::WatchDropManyHolders);
             let mut freed_held = Vec::new();
             for t in &mut trackers {
                 if t.start >= t.end {
@@ -1661,8 +1683,10 @@ impl Tracked {
             }
         };
         if !free.is_empty() {
+            let _t = scope(Slot::WatchDropManyStripes);
             open_free_pages_by_stripe(&free);
         }
+        let _t = scope(Slot::WatchDropManyFree);
         drop(trackers);
     }
 }
@@ -3486,7 +3510,9 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new, and read-write.
 pub fn title_memory_remapped(at: usize, len: usize) {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::WatchRemapped);
+    // mac: a slow-step probe; its parts are `watch.remapped.*`.
+    use crate::diag_time::{Slot, phase as scope};
+    let _t = crate::diag_time::probed_with(Slot::WatchRemapped, len as u64);
     // mac: its guard-lock holds as writer are `hold.guard_w.remapped`.
     let _remapping = Remapping::enter();
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
@@ -3498,7 +3524,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
     // First (before the guard lock): a texture copy-back landing there now
     // is let finish, and none pending lands after (`crate::texback`).
-    crate::texback::remapped(at, len);
+    {
+        let _t = scope(Slot::WatchRemappedTexback);
+        crate::texback::remapped(at, len);
+    }
     let touches = |g: &Guards| {
         g.protected.range(first..last).next().is_some()
             || g.holders.range(first..last).next().is_some()
@@ -3506,11 +3535,23 @@ pub fn title_memory_remapped(at: usize, len: usize) {
             || g.vetted.range(first..last).next().is_some()
             || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
     };
-    if crate::nmt_copies::locks() && !touches(&guards_read()) {
-        return;
+    if crate::nmt_copies::locks() {
+        let read = scope(Slot::WatchRemappedRead);
+        let touched = touches(&guards_read());
+        if let Some((start, end)) = read.finish()
+            && !touched
+        {
+            crate::diag_time::add_ticks(Slot::WatchRemappedFast, end.saturating_sub(start));
+        }
+        if !touched {
+            return;
+        }
     }
     let (need_open_mask, orphan_free) = {
+        let taking = scope(Slot::WatchRemappedWrite);
         let mut g = guards();
+        drop(taking);
+        let _marks = scope(Slot::WatchRemappedMarks);
         if !touches(&g) {
             return;
         }
@@ -3564,9 +3605,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         (mask, orphan_free)
     };
     if need_open_mask.iter().any(|&w| w != 0) {
+        let _t = scope(Slot::WatchRemappedOpen);
         open_ranges_with_mask(&[(first, last)], need_open_mask, false, true);
     }
     if !orphan_free.is_empty() {
+        let _t = scope(Slot::WatchRemappedOrphans);
         open_free_pages_by_stripe(&orphan_free);
     }
 }

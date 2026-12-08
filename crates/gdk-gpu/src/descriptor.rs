@@ -1303,6 +1303,8 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 struct ViewsHold {
     start: u64,
     probe: crate::diag_gap::HoldProbe,
+    /// mac: the slow-step probe (`MACBOX_DIAG_STEPS`).
+    slow: Option<crate::diag_step::Probe>,
     before: u8,
     len: usize,
     cap: usize,
@@ -1331,6 +1333,7 @@ fn views_hold_begin(views: &Views) -> Option<ViewsHold> {
     (start != 0).then(|| ViewsHold {
         start,
         probe: crate::diag_gap::hold_probe(),
+        slow: crate::diag_step::begin(start),
         before: crate::diag_time::mark_held(crate::diag_time::locks::VIEWS_W),
         len: views.list.len(),
         cap: views.list.capacity(),
@@ -1347,9 +1350,10 @@ fn views_hold_end(
     freed: usize,
     grew: Option<(usize, usize, u64)>,
 ) -> Option<ViewsHoldDone> {
-    let hold = hold?;
+    let mut hold = hold?;
     let now = crate::diag_time::now();
     let held = now.saturating_sub(hold.start);
+    crate::diag_step::end(hold.slow.take(), crate::diag_step::Kind::Hold, site, now);
     let waited = crate::diag_trace::on() && crate::diag_trace::long_waiter(crate::diag_trace::lock::VIEWS, now);
     crate::diag_time::add_ticks(crate::diag_time::Slot::HoldViewsW, held);
     crate::diag_time::add_ticks(site, held);

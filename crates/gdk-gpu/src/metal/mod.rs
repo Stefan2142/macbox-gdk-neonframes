@@ -336,6 +336,8 @@ impl Metal {
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
+        bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -346,6 +348,8 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
+        bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -465,6 +469,9 @@ struct Presenting {
     /// present (`crate::diag_gap`).
     gaps: crate::diag_gap::Reader,
     last_ticks: u64,
+    /// mac: slow steps, BUILDING's histograms, map counts, VM
+    /// counters (`crate::diag_step`, `crate::diag_maps`).
+    steps_report: crate::diag_step::Report,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -563,9 +570,11 @@ impl Metal {
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
         {
-            let _t = crate::diag_time::scope(crate::diag_time::Slot::PresentBridge);
+            let _t = crate::diag_time::probed(crate::diag_time::Slot::PresentBridge);
             // SAFETY: the entry's struct.
             unsafe { self.bridge.call(Call::Present, &mut args) };
+            // mac: the call's parts, inside its probe.
+            bridge::add_phases(&bridge::PRESENT_PHASES, &args.ph);
         }
         let _report = crate::diag_time::scope(crate::diag_time::Slot::PresentReport);
         let now = Instant::now();
@@ -576,6 +585,21 @@ impl Metal {
         // mac: the diag timers' deltas since the last present (every present,
         // so a long frame's are its own).
         let timers = crate::diag_time::on().then(|| crate::diag_time::take_frame(&mut p.timers_frame));
+        // mac: the frame's map counts, histograms, VM counters and
+        // slow steps; the slow steps' lines go to the report thread now.
+        let mut steps_report = crate::diag_time::on().then(|| p.steps_report.frame(crate::diag_time::ns_per_tick()));
+        if let Some(m) = steps_report.as_mut()
+            && !m.slow.is_empty()
+        {
+            let slow = std::mem::take(&mut m.slow);
+            let shown = slow.len().min(crate::diag_step::lines_per_frame());
+            p.steps_report.shown(shown, slow.len() - shown);
+            let (n, npt) = (slow.len(), crate::diag_time::ns_per_tick());
+            m.slow_n = n;
+            report_later(Box::new(move || {
+                crate::diag_step::write_lines(frame, &slow, npt);
+            }));
+        }
         // mac: the upload and eviction counters' deltas, likewise.
         let counts = queue::stats_timing_on().then(|| {
             let (up, evict) = (texture::upload_sums(), memory::evict_sums());
@@ -645,6 +669,9 @@ impl Metal {
             let (present_ns, report_ns) = (args.cpu_ns, p.report_ns);
             let timers = timers.as_ref().map(|t| t.text(1.0)).unwrap_or_default();
             let bridge = bridge::calls_text(&args.calls, 1.0);
+            let (maps, bhist, slow, vm, copymax, verify) = steps_report
+                .take()
+                .map_or_else(Default::default, |m| (m.maps, m.bhist, m.slow_n.to_string(), m.vm, m.copymax, m.verify));
             report_later(Box::new(move || {
                 let gaps = match &gaps {
                     Some(top) => crate::diag_gap::text_shared(top, ns_per_tick),
@@ -672,6 +699,12 @@ impl Metal {
                     evict = %evict,
                     bridge = %bridge,
                     gaps = %gaps,
+                    maps = %maps,
+                    bhist = %bhist,
+                    slow = %slow,
+                    vm = %vm,
+                    copymax = %copymax,
+                    verify = %verify,
                     "metal long frame"
                 );
             }));
@@ -760,7 +793,9 @@ impl Metal {
                     let trace = crate::diag_trace::stats_text();
                     // mac: the window's BCPack requests and decoded bytes.
                     let ds = crate::diag_ds::window_text();
-                    tracing::info!(frame, frames = p.frames, clock = %clock, timers = %timers, gaps = %gaps, trace = %trace, ds = %ds, "metal diag timers");
+                    // mac: `maps=[...]` (window totals), and with their switches `bhist=`, `slow=`, `vm=`.
+                    let steps_report = p.steps_report.window_text(crate::diag_time::ns_per_tick());
+                    tracing::info!(frame, frames = p.frames, clock = %clock, timers = %timers, gaps = %gaps, trace = %trace, ds = %ds, steps = %steps_report, "metal diag timers");
                 }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

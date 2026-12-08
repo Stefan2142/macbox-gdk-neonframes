@@ -264,7 +264,125 @@ slots! {
     // The completion thread ("macbox metal completion").
     CmpWork = "cmp.work", "the completion thread paying and pumping after a serial (not its waits)";
     CmpPoll = "cmp.poll", "the completion thread's held-work poll";
+    // mac: appended so every older slot keeps its index and its place in the lines.
+    // The phases of the long steps (`crate::diag_step` names them per slow step). Contended-wait slots
+    // (`lock.*`, `*_wait`) read no clock when the lock is free.
+    LockGuardW = "lock.guard_w", "the write watch's guard lock as writer, any taker (the fault handler too)";
+    LockGuardR = "lock.guard_r", "the guard lock as reader (MACBOX_NMT_COPIES=locks)";
+    LockBuildingWHandoff = "lock.building_w.handoff", "MACBOX_DIAG_BUILDING_HIST: of a contended BUILDING.write wait, from the lock's last release (any holder) to this writer's acquisition";
+    WatchGuardsDrain = "watch.guards.drain", "taking the guard lock as writer: marking blocks faults opened under the lock (OPENED_UNDER_LOCK), any taker (MACBOX_DIAG_PHASES only)";
+    WatchStripePageWait = "watch.stripe.page_wait", "a stripe's page lock (PAGE_LOCKS), any caller";
+    WatchStripeGuard = "watch.stripe.guard", "under a stripe's page lock: the guard lock as writer again, picking the pages to open (wait included) (MACBOX_DIAG_PHASES only)";
+    WatchProtect = "watch.protect", "one VirtualProtect of the write watch (n = calls), any caller (MACBOX_DIAG_PHASES only)";
+    WatchDropMany = "watch.drop_many", "Tracked::drop_many, whole: dropping write trackers in one guard-lock hold, then opening freed pages";
+    WatchDropManyGuards = "watch.drop_many.guards", "drop_many taking the guard lock as writer (wait and drain included) (MACBOX_DIAG_PHASES only)";
+    WatchDropManyHolders = "watch.drop_many.holders", "drop_many under the guard lock: the holders walk and collect_unwatched (MACBOX_DIAG_PHASES only)";
+    WatchDropManyStripes = "watch.drop_many.stripes", "drop_many opening freed pages per stripe (page lock, guard lock again, VirtualProtect) (MACBOX_DIAG_PHASES only)";
+    WatchDropManyFree = "watch.drop_many.free", "drop_many dropping the trackers (dirty bits back to FREE_BITS) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedTexback = "watch.remapped.texback", "title_memory_remapped: texback::remapped (the copy-back tickets' mutex, wait included) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedRead = "watch.remapped.read", "title_memory_remapped: the check under the guard lock as reader (wait included; n = checks) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedFast = "watch.remapped.fast", "title_memory_remapped returning after the reader check (n = such returns; time = their checks) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedWrite = "watch.remapped.write", "title_memory_remapped taking the guard lock as writer (wait and drain included) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedMarks = "watch.remapped.marks", "title_memory_remapped under the guard lock as writer: marks, closes, alias links, the stripe mask (MACBOX_DIAG_PHASES only)";
+    WatchRemappedOpen = "watch.remapped.open", "title_memory_remapped: open_ranges_with_mask (page locks, guard lock again, VirtualProtect) (MACBOX_DIAG_PHASES only)";
+    WatchRemappedOrphans = "watch.remapped.orphans", "title_memory_remapped: opening orphaned alias pages per stripe (MACBOX_DIAG_PHASES only)";
+    MemUnwrapDeferredBuildingWait = "mem.unwrap_deferred.building_wait", "unwrap_deferred(_batch) waiting for BUILDING.write (contended only)";
+    MemUnwrapDeferredWrapsWait = "mem.unwrap_deferred.wraps_wait", "unwrap_deferred(_batch) waiting for WRAPS.write under BUILDING.write (contended only)";
+    MemUnwrapDeferredRemove = "mem.unwrap_deferred.remove", "unwrap_deferred(_batch) under BUILDING.write and WRAPS.write: removing spans and wraps (SPANS.write, page table, wrap_gone) (MACBOX_DIAG_PHASES only)";
+    MemUnwrapDeferredEmpty = "mem.unwrap_deferred.empty", "unwrap_deferred(_batch) takes of BUILDING.write that removed nothing (n; time = their removal step under both locks, with MACBOX_DIAG_PHASES; else 0)";
+    MemUnwrapDeferredFinish = "mem.unwrap_deferred.finish", "unwrap_deferred(_batch) after BUILDING: the token, DEFERRED_IDS, burying (MACBOX_DIAG_PHASES only)";
+    MemRemoveSpansWait = "mem.remove.spans_wait", "removing wraps: waiting for SPANS.write (contended only; any remover)";
+    MemRemoveWrapGone = "mem.remove.wrap_gone", "removing wraps: descriptor::metal::wrap_gone per removed span or wrap (any remover) (MACBOX_DIAG_PHASES only)";
+    MemWrapSliceWrapsWait = "mem.wrap_slice.wraps_wait", "wrap_slice's fast path waiting for WRAPS.write (contended only)";
+    MemWrapSliceArrived = "mem.wrap_slice.arrived", "wrap_slice's fast path: descriptor::metal::wraps_arrived after the insert (MACBOX_DIAG_PHASES only)";
+    MemWrapSliceSlow = "mem.wrap_slice.slow", "wrap_slice's slow path (an overlap): BUILDING.write, removal, the GPU wait (MACBOX_DIAG_PHASES only)";
+    XmemUnmap = "xmem.unmap", "unmapping title views under PHYSICAL (map, map_alias, VirtualFree's), whole (MACBOX_DIAG_PHASES only)";
+    XmemUnmapUnwrap = "xmem.unmap.unwrap", "xmem.unmap: the Metal unwrap of the views (unwrap_deferred_batch; metal_memory_unmapping) (MACBOX_DIAG_PHASES only)";
+    XmemUnmapUntil = "xmem.unmap.until", "xmem.unmap: unmapped_until and shown bookkeeping per view (MACBOX_DIAG_PHASES only)";
+    XmemUnmapDetach = "xmem.unmap.detach", "xmem.unmap: detaching direct views (mmap back to anonymous pages) (MACBOX_DIAG_PHASES only)";
+    XmemUnmapRewrap = "xmem.unmap.rewrap", "xmem.unmap: wrapping the remnants again (physical_mapped_metal) (MACBOX_DIAG_PHASES only)";
+    XmemUnmapRemapped = "xmem.unmap.remapped", "xmem.unmap: title_memory_remapped of the unmapped views (MACBOX_DIAG_PHASES only)";
+    XmemUnmapWine = "xmem.unmap.wine", "xmem.unmap: Wine UnmapViewOfFile2 and mapping non-direct remnants again (MACBOX_DIAG_PHASES only)";
+    XmemScatter = "xmem.scatter", "XMemMapPhysicalPagesScatter, whole (its entries are xmem.map calls; trace size = entries)";
+    HoldXmemPhysicalMapWrap = "hold.xmem_physical.map.wrap", "XMemMapPhysicalPages under PHYSICAL: registering the view's Metal wrap (physical_mapped_metal) (MACBOX_DIAG_PHASES only)";
+    HoldXmemPhysicalMapAliasWrap = "hold.xmem_physical.map_alias.wrap", "map_alias under PHYSICAL: registering the view's Metal wrap (MACBOX_DIAG_PHASES only)";
+    DescStripeWait = "desc.stripe_wait", "a descriptor heap's slot stripe mutex under BUILDING.read (sync_changed, mirror; contended only)";
+    SwBatchCommitLock = "sw.batch.commit.lock", "the bridge's submit waiting for its submit lock (held by another submit or a present; also the uploads' submits)";
+    SwBatchCommitCbNew = "sw.batch.commit.cb_new", "the bridge's submit making command buffers (blocks at the queue's in-flight limit)";
+    SwBatchCommitResLock = "sw.batch.commit.res_lock", "the bridge's submit waiting for the residency lock";
+    SwBatchCommitResCommit = "sw.batch.commit.res_commit", "the bridge's submit committing residency changes (under the residency lock)";
+    SwBatchCommitDraw = "sw.batch.commit.k_draw", "the bridge's submit encoding draws (each command to the next; encoder changes it caused included) (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitDispatch = "sw.batch.commit.k_dispatch", "the bridge's submit encoding dispatches and UAV clears (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitIndirect = "sw.batch.commit.k_indirect", "the bridge's submit encoding indirect commands (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitCopy = "sw.batch.commit.k_copy", "the bridge's submit encoding copies, fills, uploads, downloads, resolves, depth syncs (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitPass = "sw.batch.commit.k_pass", "the bridge's submit beginning and ending render passes (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitState = "sw.batch.commit.k_state", "the bridge's submit encoding state (pipelines, raster, viewports, arguments, barriers) (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitUpscale = "sw.batch.commit.k_upscale", "the bridge's submit encoding MetalFX upscales and frame interpolation (MACBOX_DIAG_PHASES only)";
+    SwBatchCommitCbCommit = "sw.batch.commit.cb_commit", "the bridge's submit committing command buffers";
+    PresentBridgeLock = "present.bridge.lock", "the bridge's present waiting for the submit lock (a submit encoding meanwhile)";
+    PresentBridgeDrawable = "present.bridge.drawable", "the bridge's present in nextDrawable";
+    PresentBridgeCbNew = "present.bridge.cb_new", "the bridge's present making command buffers (the queue's in-flight limit)";
+    PresentBridgeResLock = "present.bridge.res_lock", "the bridge's present waiting for the residency lock";
+    PresentBridgeResCommit = "present.bridge.res_commit", "the bridge's present committing residency changes";
+    PresentBridgeMfx = "present.bridge.mfx", "the bridge's present encoding MetalFX frame generation";
+    PresentBridgeCbCommit = "present.bridge.cb_commit", "the bridge's present committing command buffers";
+    QExecuteUploadProbeRecord = "q.execute.upload.probe.record", "MACBOX_DIAG_UPLOAD_PROBES + MACBOX_DIAG_UPLOAD_LOG: making and queueing one uploaded texture's record (BY_MEMORY mutex, the ranges' mutex for a first upload; n = records; pool threads summed)";
+    // mac: appended last, so every earlier slot keeps its index.
+    QExecuteUploadProbeHash = "q.execute.upload.probe.hash", "MACBOX_DIAG_UPLOAD_HASH (with MACBOX_DIAG_UPLOAD_PROBES + MACBOX_DIAG_UPLOAD_LOG): hashing a first upload's detiled bytes, one subresource per call, for the H lines (n = subresources; pool threads summed)";
+    ProbeViewMip = "probe.view_mip", "MACBOX_DIAG_UPLOAD_PROBES + MACBOX_DIAG_UPLOAD_LOG: noting a view's mips on its texture (the texture's diag mutex) and queueing its V line; on the thread making the view, under BUILDING.read and the slot stripe";
 }
+
+/// mac: the number of slots (for `crate::diag_step`'s per-thread phases).
+pub(crate) const SLOTS: usize = NAMES.len();
+
+/// mac: whether a slot's time inside a long step is named as one of its
+/// phases (`crate::diag_step`): lock waits and holds, the bridge's object
+/// calls, title memory under Metal, the write watch, XMem, GPU waits,
+/// texture making, descriptor stripes. Not the per-draw ones.
+pub(crate) static PHASE: [bool; COUNT] = {
+    const fn starts(s: &str, p: &str) -> bool {
+        let (s, p) = (s.as_bytes(), p.as_bytes());
+        if s.len() < p.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < p.len() {
+            if s[i] != p[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    const PREFIXES: [&str; 13] = [
+        "lock.",
+        "hold.",
+        "bridge.",
+        "mem.",
+        "watch.",
+        "xmem.",
+        "gpu.",
+        "tex.",
+        "desc.",
+        "q.execute.upload.detach",
+        "sw.batch.commit.",
+        "present.bridge.",
+        "list.copy",
+    ];
+    let mut t = [false; COUNT];
+    let mut i = 0;
+    while i < COUNT {
+        let mut k = 0;
+        while k < PREFIXES.len() {
+            if starts(NAMES[i], PREFIXES[k]) {
+                t[i] = true;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+};
 
 const COUNT: usize = NAMES.len();
 
@@ -300,6 +418,60 @@ const ASKED: u8 = 1;
 const TIMERS: u8 = 2;
 const GAPS: u8 = 4;
 const TRACE: u8 = 8;
+/// mac: `MACBOX_DIAG_STEPS=1` (with the timers): the slow-step lines and
+/// their phases (`crate::diag_step`).
+const STEPS: u8 = 16;
+/// mac: `MACBOX_DIAG_BUILDING_HIST=1` (with the timers): BUILDING's hold and
+/// wait histograms, hand-off and readers-overtaking counts
+/// (`crate::diag_step`'s `bhist=`).
+const HIST: u8 = 32;
+/// mac: `MACBOX_DIAG_TRACE_BW_ALL=1` (with the event trace): every BUILDING
+/// writer wait and hold is written, whatever its length.
+const BW_ALL: u8 = 64;
+/// mac: `MACBOX_DIAG_PHASES=1` (with the timers): the per-call phase
+/// sub-scopes of the mapping, unwrap, remove and write-watch steps
+/// ([`phase`]); off by default (one relaxed load each).
+const PHASES: u8 = 128;
+
+/// mac: [`scope`] if `MACBOX_DIAG_PHASES` is on, else an idle scope (one
+/// relaxed load, no clock read).
+#[inline]
+pub fn phase(slot: Slot) -> Scope {
+    if STATE.load(Relaxed) & PHASES == 0 {
+        return Scope { slot, start: 0, tracked: false, trace: 0, arg: 0, _thread: std::marker::PhantomData };
+    }
+    scope(slot)
+}
+
+/// mac: whether the phase sub-scopes run ([`phase`]).
+#[inline]
+pub fn phases_on() -> bool {
+    state() & PHASES != 0
+}
+
+/// mac: whether the slow-step probes run (one relaxed load once asked).
+#[inline]
+pub fn steps_on() -> bool {
+    state() & STEPS != 0
+}
+
+/// mac: whether BUILDING's histograms run (one relaxed load once asked).
+#[inline]
+pub fn hist_on() -> bool {
+    state() & HIST != 0
+}
+
+/// mac: [`steps_on`] without asking (for `add_ticks`, which never asks).
+#[inline]
+pub(crate) fn steps_running() -> bool {
+    STATE.load(Relaxed) & STEPS != 0
+}
+
+/// mac: whether every BUILDING writer wait and hold goes to the trace.
+#[inline]
+fn bw_all() -> bool {
+    STATE.load(Relaxed) & (BW_ALL | TRACE) == BW_ALL | TRACE
+}
 
 /// [`STATE`], asked once.
 #[inline]
@@ -363,6 +535,7 @@ pub fn retune() {
         MS_TICKS.store(((1e6 / npt) as u64).max(1), Relaxed);
         crate::diag_gap::retune(npt);
         crate::diag_trace::retune(npt);
+        crate::diag_step::configure(npt);
     }
 }
 
@@ -396,10 +569,20 @@ fn init() -> bool {
         }
     }
     let trace = on && crate::diag_trace::start(npt);
+    // mac: the slow-step probes and BUILDING's histograms (off by default).
+    let steps = on && set("MACBOX_DIAG_STEPS");
+    let hist = on && set("MACBOX_DIAG_BUILDING_HIST");
+    if steps || hist {
+        crate::diag_step::configure(npt);
+    }
     let state = ASKED
         | if on { TIMERS } else { 0 }
         | if gaps { GAPS } else { 0 }
-        | if trace { TRACE } else { 0 };
+        | if trace { TRACE } else { 0 }
+        | if steps { STEPS } else { 0 }
+        | if hist { HIST } else { 0 }
+        | if trace && set("MACBOX_DIAG_TRACE_BW_ALL") { BW_ALL } else { 0 }
+        | if on && set("MACBOX_DIAG_PHASES") { PHASES } else { 0 };
     if STATE.compare_exchange(0, state, Relaxed, Relaxed).is_ok() && on {
         // The cost of a read of each clock, for the overhead estimate.
         let reads = 1000u32;
@@ -450,6 +633,23 @@ pub(crate) fn force_trace(hold_us: u64, wait_us: u64, scope_us: u64) {
     base();
     crate::diag_trace::set_thresholds(hold_us, wait_us, scope_us);
     STATE.store(ASKED | TIMERS | TRACE, Relaxed);
+}
+
+/// Tests: the timers, the slow-step probes (threshold `step_ms`) and
+/// BUILDING's histograms on.
+#[cfg(test)]
+pub(crate) fn force_steps(step_ms: f64) {
+    base();
+    crate::diag_step::set_threshold_ms(step_ms);
+    crate::diag_step::configure(calibrate());
+    STATE.store(ASKED | TIMERS | STEPS | HIST | PHASES, Relaxed);
+}
+
+/// Tests: the timers on, the phase sub-scopes on or off.
+#[cfg(test)]
+pub(crate) fn force_phases(on: bool) {
+    base();
+    STATE.store(ASKED | TIMERS | if on { PHASES } else { 0 }, Relaxed);
 }
 
 /// Tests: the timers and the gap tracker on, with gaps from `gap_ms`.
@@ -564,6 +764,11 @@ pub fn add_ticks(slot: Slot, ticks: u64) {
             c.set(c.get() + ticks);
         });
     }
+    // mac: a phase of this thread's open slow-step probe (`crate::diag_step`;
+    // off: one relaxed load).
+    if steps_running() && PHASE[slot as usize] {
+        crate::diag_step::phase_add(slot as usize, ticks);
+    }
     let c = &CELLS[slot as usize];
     c.total.fetch_add(ticks, Relaxed);
     c.count.fetch_add(1, Relaxed);
@@ -595,6 +800,20 @@ pub struct Scope {
 impl Drop for Scope {
     #[inline]
     fn drop(&mut self) {
+        self.end_now();
+    }
+}
+
+impl Scope {
+    /// mac: ends the scope now; its start and end ticks (`None` with the
+    /// timers off). For callers that also want the time (one clock read).
+    #[inline]
+    pub fn finish(mut self) -> Option<(u64, u64)> {
+        self.end_now()
+    }
+
+    #[inline]
+    fn end_now(&mut self) -> Option<(u64, u64)> {
         if self.start != 0 {
             let end = ticks();
             add_ticks(self.slot, end.saturating_sub(self.start));
@@ -627,8 +846,61 @@ impl Drop for Scope {
             {
                 slow_call(self.slot, end.saturating_sub(self.start));
             }
+            let start = std::mem::replace(&mut self.start, 0);
+            return Some((start, end));
         }
+        None
     }
+}
+
+/// mac: a [`Scope`] that is also a slow-step probe (`crate::diag_step`):
+/// with `MACBOX_DIAG_STEPS=1`, a call of `MACBOX_DIAG_STEP_MS` or more gets
+/// a "metal slow step" line with its processor time, exceptions and
+/// phases. Without the switch: the scope alone.
+#[must_use = "a probed scope times until it is dropped"]
+pub struct Probed {
+    scope: Option<Scope>,
+    probe: Option<crate::diag_step::Probe>,
+}
+
+impl Drop for Probed {
+    #[inline]
+    fn drop(&mut self) {
+        self.end_now();
+    }
+}
+
+impl Probed {
+    /// mac: ends it now; its start and end ticks (`None` with the timers off).
+    #[inline]
+    pub fn finish(mut self) -> Option<(u64, u64)> {
+        self.end_now()
+    }
+
+    #[inline]
+    fn end_now(&mut self) -> Option<(u64, u64)> {
+        let scope = self.scope.take()?;
+        let slot = scope.slot;
+        let (start, end) = scope.finish()?;
+        crate::diag_step::end(self.probe.take(), crate::diag_step::Kind::Step, slot, end);
+        Some((start, end))
+    }
+}
+
+/// mac: [`scope_with`] as a slow-step probe (see [`Probed`]). The probe
+/// ends after the scope's own time is added; its own slot is left out of
+/// its phases by `crate::diag_step`.
+#[inline]
+pub fn probed_with(slot: Slot, arg: u64) -> Probed {
+    let scope = scope_with(slot, arg);
+    let probe = if scope.start != 0 { crate::diag_step::begin(scope.start) } else { None };
+    Probed { scope: Some(scope), probe }
+}
+
+/// mac: [`probed_with`] without a size.
+#[inline]
+pub fn probed(slot: Slot) -> Probed {
+    probed_with(slot, 0)
 }
 
 /// Times from now until the returned guard is dropped. With the gap
@@ -679,7 +951,7 @@ const fn trace_mode(slot: Slot) -> u8 {
         QExecute | QExecuteUpload | QExecutePump | QPresent | QPresentCapWait | QFlush | QPageMappings | TitleFrameWait
         | SwTake | SwBatch | SwBatchCommit | SwBatchEmpty | SwUploads | SwSignal | SwPresent | SwSync
         | SwPresentRelease | PresentBridge | PresentReport | Reap | ReapEvictTextures | ReapRelease | MemEvictSpans
-        | MemEvictSpansSelect | MemEvictSpansLocked | MemEvictSpansBury | MemEvictSpansUnmap => TRACE_ALWAYS,
+        | MemEvictSpansSelect | MemEvictSpansLocked | MemEvictSpansBury | MemEvictSpansUnmap | XmemScatter => TRACE_ALWAYS,
         DsWorker => TRACE_WINDOW,
         _ if traced_by_length(slot) => TRACE_LONG,
         _ => 0,
@@ -729,6 +1001,10 @@ const fn traced_by_length(slot: Slot) -> bool {
             | MemWrapSlice
             | HoldViewsWRecordWrite
             | HoldViewsWRecordGrow
+            | XmemUnmap
+            | HoldXmemPhysicalMapWrap
+            | HoldXmemPhysicalMapAliasWrap
+            | WatchDropMany
     )
 }
 
@@ -787,6 +1063,37 @@ pub fn write<T>(l: &RwLock<T>, slot: Slot) -> RwLockWriteGuard<'_, T> {
     }
 }
 
+/// mac: BUILDING as writer, its contended wait timed into `lock.building_w`
+/// and, if given, the site's own wait slot `site_wait`; with
+/// `MACBOX_DIAG_BUILDING_HIST` the wait's histogram, hand-off and the
+/// readers that got in meanwhile (`crate::diag_step`). A free lock: no
+/// clock read, as [`write`].
+#[inline]
+fn write_building<T>(l: &RwLock<T>, site_wait: Option<Slot>) -> RwLockWriteGuard<'_, T> {
+    match l.try_write() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            // The scope's two clock reads are the wait's start and end: no
+            // more are taken for the site slot and the histogram.
+            let t = scope(Slot::LockBuildingW);
+            let entered = if hist_on() { crate::diag_step::building_readers_entered() } else { 0 };
+            let w = wait_begin_forced(lock_of(Slot::LockBuildingW), 1, Some(Slot::LockBuildingW), bw_all());
+            let g = l.write().unwrap_or_else(|e| e.into_inner());
+            wait_end(w);
+            if let Some((started, got)) = t.finish() {
+                if let Some(site) = site_wait {
+                    add_ticks(site, got.saturating_sub(started));
+                }
+                if hist_on() {
+                    crate::diag_step::building_writer_waited(started, got, entered);
+                }
+            }
+            g
+        }
+    }
+}
+
 /// The event trace's lock (`crate::diag_trace::lock`) of a `lock.*` slot.
 const fn lock_of(slot: Slot) -> u8 {
     use crate::diag_trace::lock;
@@ -804,6 +1111,8 @@ pub struct WaitTrace {
     lock: u8,
     role: u8,
     slot: u16,
+    /// mac: written however short (`MACBOX_DIAG_TRACE_BW_ALL`).
+    force: bool,
     _waiting: crate::diag_trace::Waiting,
 }
 
@@ -813,12 +1122,18 @@ pub struct WaitTrace {
 /// the lock is taken.
 #[inline]
 pub fn wait_begin(lock: u8, role: u8, slot: Option<Slot>) -> Option<WaitTrace> {
+    wait_begin_forced(lock, role, slot, false)
+}
+
+/// mac: [`wait_begin`]; `force`: the record is written however short.
+#[inline]
+fn wait_begin_forced(lock: u8, role: u8, slot: Option<Slot>, force: bool) -> Option<WaitTrace> {
     if !trace_on() {
         return None;
     }
     let start = ticks();
     let slot = slot.map_or(u16::MAX, |s| s as u16);
-    Some(WaitTrace { start, lock, role, slot, _waiting: crate::diag_trace::waiting(lock, start) })
+    Some(WaitTrace { start, lock, role, slot, force, _waiting: crate::diag_trace::waiting(lock, start) })
 }
 
 /// The wait [`wait_begin`] began ended: its record if it lasted
@@ -828,7 +1143,7 @@ pub fn wait_end(w: Option<WaitTrace>) {
     let Some(w) = w else { return };
     let len = ticks().saturating_sub(w.start);
     drop(w._waiting);
-    if crate::diag_trace::wait_long(len) {
+    if w.force || crate::diag_trace::wait_long(len) {
         use crate::diag_trace::{Ev, Keep, Rec, record};
         let sub = u16::from(w.lock) | u16::from(w.role) << 8;
         record(Rec::new(w.start, Ev::Wait, sub, len, u64::from(w.slot)), Keep::Seed);
@@ -908,6 +1223,8 @@ pub struct Held<G> {
     bit: u8,
     before: u8,
     probe: Option<crate::diag_gap::HoldProbe>,
+    /// mac: the slow-step probe (`MACBOX_DIAG_STEPS`).
+    step: Option<crate::diag_step::Probe>,
 }
 
 impl<G> std::ops::Deref for Held<G> {
@@ -931,15 +1248,31 @@ impl<G> Drop for Held<G> {
         let end = ticks();
         // BUILDING's writers: a waiter that waited long, seen while held.
         let writer = self.bit == locks::BUILDING_W;
+        let building = hist_on() && self.bit & (locks::BUILDING_R | locks::BUILDING_W) != 0;
+        // mac: the release time is stored before letting go, so a
+        // writer that gets the lock next reads this release (its hand-off).
+        if building {
+            crate::diag_step::building_release_at(end);
+        }
         let traced = state() & TRACE != 0;
         let waited = traced && writer && crate::diag_trace::long_waiter(crate::diag_trace::lock::BUILDING, end);
         drop(self.guard.take());
         let t = end.saturating_sub(self.start);
+        // mac: the slow-step probe ends before the hold's own slots are added
+        // (they are not its phases); BUILDING's histogram.
+        crate::diag_step::end(self.step.take(), crate::diag_step::Kind::Hold, self.site, end);
+        if building {
+            crate::diag_step::building_released(self.site, writer, t);
+        }
         add_ticks(self.hold, t);
         add_ticks(self.site, t);
         unmark_held(self.before);
         if traced {
-            hold_record(self.start, t, self.site, crate::diag_trace::lock::BUILDING, u8::from(writer), waited, 0);
+            if writer && bw_all() {
+                hold_record_forced(self.start, t, self.site, crate::diag_trace::lock::BUILDING, 1, waited, 0);
+            } else {
+                hold_record(self.start, t, self.site, crate::diag_trace::lock::BUILDING, u8::from(writer), waited, 0);
+            }
         }
         if let Some(probe) = &self.probe
             && t >= ms_ticks().saturating_mul(20)
@@ -949,22 +1282,77 @@ impl<G> Drop for Held<G> {
     }
 }
 
-fn held<G>(guard: G, hold: Slot, site: Slot, bit: u8) -> Held<G> {
-    let start = now();
-    let (before, probe) = if start != 0 { (mark_held(bit), Some(crate::diag_gap::hold_probe())) } else { (0, None) };
-    Held { guard: Some(guard), start, hold, site, bit, before, probe }
+/// mac: what a timed hold notes before it takes its lock (the
+/// held bits, the long-hold probe, the slow-step probe), so none of it is
+/// done while holding the lock or counted in the hold.
+struct HoldSetup {
+    on: bool,
+    before: u8,
+    probe: Option<crate::diag_gap::HoldProbe>,
+    step: Option<crate::diag_step::Probe>,
+}
+
+#[inline]
+fn hold_setup(bit: u8) -> HoldSetup {
+    if !on() {
+        return HoldSetup { on: false, before: 0, probe: None, step: None };
+    }
+    HoldSetup { on: true, before: mark_held(bit), probe: Some(crate::diag_gap::hold_probe()), step: crate::diag_step::begin_pending() }
+}
+
+/// The hold of `guard` (just taken) starts now: one clock read, after the
+/// slow-step probe's thread-local setup (switch on only).
+#[inline]
+fn held<G>(guard: G, s: HoldSetup, hold: Slot, site: Slot, bit: u8) -> Held<G> {
+    let mut start = 0;
+    let step = s.step.and_then(|p| {
+        p.started(|| {
+            start = ticks();
+            start
+        })
+    });
+    if s.on && start == 0 {
+        start = ticks();
+    }
+    Held { guard: Some(guard), start, hold, site, bit, before: s.before, probe: s.probe, step }
 }
 
 /// [`read`], with the hold timed into `hold` and `site` and marked as `bit`.
 #[inline]
 pub fn read_held<T>(l: &RwLock<T>, wait: Slot, hold: Slot, site: Slot, bit: u8) -> Held<RwLockReadGuard<'_, T>> {
-    held(read(l, wait), hold, site, bit)
+    let s = hold_setup(bit);
+    let g = read(l, wait);
+    // mac: BUILDING's readers, counted for the writers waiting (histograms on).
+    if bit == locks::BUILDING_R && hist_on() {
+        crate::diag_step::building_reader_entered();
+    }
+    held(g, s, hold, site, bit)
 }
 
 /// [`write`], with the hold timed into `hold` and `site` and marked as `bit`.
 #[inline]
 pub fn write_held<T>(l: &RwLock<T>, wait: Slot, hold: Slot, site: Slot, bit: u8) -> Held<RwLockWriteGuard<'_, T>> {
-    held(write(l, wait), hold, site, bit)
+    let s = hold_setup(bit);
+    if bit == locks::BUILDING_W && wait == Slot::LockBuildingW {
+        return held(write_building(l, None), s, hold, site, bit);
+    }
+    held(write(l, wait), s, hold, site, bit)
+}
+
+/// mac: [`write_held`] for BUILDING with the site's own wait slot
+/// `site_wait` (contended waits only: no clock read when the lock is free).
+#[inline]
+pub fn write_held_building<T>(l: &RwLock<T>, hold: Slot, site: Slot, site_wait: Slot) -> Held<RwLockWriteGuard<'_, T>> {
+    let s = hold_setup(locks::BUILDING_W);
+    held(write_building(l, Some(site_wait)), s, hold, site, locks::BUILDING_W)
+}
+
+/// mac: [`hold_record`] written whatever its length (`MACBOX_DIAG_TRACE_BW_ALL`).
+#[inline]
+fn hold_record_forced(start: u64, len: u64, site: Slot, lock: u8, role: u8, waited: bool, exceptions: u32) {
+    use crate::diag_trace::{Ev, HOLD_WAITED, Keep, Rec, record};
+    let b = u64::from(lock) | u64::from(role) << 8 | if waited { HOLD_WAITED << 16 } else { 0 } | u64::from(exceptions) << 32;
+    record(Rec::new(start, Ev::Hold, site as u16, len, b), Keep::Seed);
 }
 
 /// The counters as last read, for deltas between two reads.
@@ -1408,6 +1796,33 @@ mod tests {
         assert!(agg.contains(&("hold.building_r.desc_mirror", 2, 12)), "{agg:?}");
         assert!(agg.contains(&("sw.signal", 1, 3)), "{agg:?}");
         assert!(!agg.iter().any(|a| a.0 == "q.wait"), "not traced: no total");
+    }
+
+    /// mac: what one scope costs here (printed; run with
+    /// --nocapture): a full scope, a phase scope with MACBOX_DIAG_PHASES on
+    /// and off, a probed scope with the slow steps off.
+    #[test]
+    fn diag_scope_costs_are_printed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const N: u32 = 200_000;
+        let per = |f: &dyn Fn()| {
+            let at = Instant::now();
+            for _ in 0..N {
+                f();
+            }
+            at.elapsed().as_nanos() as f64 / f64::from(N)
+        };
+        force_phases(false);
+        let off = per(&|| drop(std::hint::black_box(phase(Slot::XmemUnmapUntil))));
+        let probed_off = per(&|| drop(std::hint::black_box(probed(Slot::XmemUnmapUntil))));
+        force_phases(true);
+        let on = per(&|| drop(std::hint::black_box(phase(Slot::XmemUnmapUntil))));
+        let full = per(&|| drop(std::hint::black_box(scope(Slot::XmemUnmapUntil))));
+        force(false);
+        eprintln!(
+            "diag scope cost (ns per call): scope {full:.1}, phase on {on:.1}, phase off {off:.1}, probed (steps off) {probed_off:.1}"
+        );
+        assert!(off < on, "an idle phase scope costs less than a timed one");
     }
 
     #[test]

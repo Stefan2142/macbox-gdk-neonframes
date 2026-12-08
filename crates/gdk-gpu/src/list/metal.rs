@@ -2519,8 +2519,30 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
 }
 
+/// mac: a `list.copy` call as a slow-step probe, noting the frame's
+/// longest copy with its kind and bytes (`crate::diag_step::copy_done`).
+struct CopyTimer {
+    t: Option<crate::diag_time::Probed>,
+    kind: u8,
+    bytes: u64,
+}
+
+impl CopyTimer {
+    fn new(kind: u8, bytes: u64) -> CopyTimer {
+        CopyTimer { t: Some(crate::diag_time::probed(crate::diag_time::Slot::ListCopy)), kind, bytes }
+    }
+}
+
+impl Drop for CopyTimer {
+    fn drop(&mut self) {
+        if let Some((start, end)) = self.t.take().and_then(|t| t.finish()) {
+            crate::diag_step::copy_done(end.saturating_sub(start), self.kind, self.bytes);
+        }
+    }
+}
+
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
+    let _t = CopyTimer::new(0, len);
     if len == 0 {
         return;
     }
@@ -3173,7 +3195,7 @@ extern "system" fn copy_texture_region(
     src: *const super::CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
+    let _t = CopyTimer::new(1, 0);
     // SAFETY: the title passes both locations (null tolerated) and a box or null.
     let (Some(dst), Some(src), b) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { source_box.as_ref() }.copied())
     else {
@@ -3203,7 +3225,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
-            let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
+            let _t = CopyTimer::new(2, 0);
             if !r.copy_whole(dst, src) {
                 DROPPED[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -3216,7 +3238,7 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 }
 
 extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListCopy);
+    let _t = CopyTimer::new(3, 0);
     with(this, |r| {
         if !r.resolve_subresource(dst, dst_sub, src, src_sub, format) {
             DROPPED[1].fetch_add(1, Ordering::Relaxed);

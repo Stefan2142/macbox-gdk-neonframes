@@ -1149,7 +1149,7 @@ fn has_overlap(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
 /// `handle` (`gpu` is the slice's GPU address). No `newBufferWithBytesNoCopy`
 /// call and no residency-set mutation occur.
 pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemWrapSlice);
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemWrapSlice);
     if super::metal().is_none() || len == 0 || handle == 0 {
         return;
     }
@@ -1157,7 +1157,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // existing wrap, so it never needs `BUILDING.write()` (avoiding stalling
     // descriptor-heap sync and `queue::pump` during streaming bursts).
     {
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = crate::diag_time::write(&WRAPS, crate::diag_time::Slot::MemWrapSliceWrapsWait);
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1188,10 +1188,12 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 note_grown_wrap(at);
             }
             drop(map);
+            let _a = crate::diag_time::phase(crate::diag_time::Slot::MemWrapSliceArrived);
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
             return;
         }
     }
+    let _slow = crate::diag_time::phase(crate::diag_time::Slot::MemWrapSliceSlow);
     loop {
         let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWWrap, crate::diag_time::locks::BUILDING_W);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -1873,39 +1875,64 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// records the returned serial so any later reuse of the same physical page
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemUnwrapDeferred);
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemUnwrapDeferred);
+    unwrap_deferred_one(at, len)
+}
+
+/// mac: [`unwrap_deferred`] without its scope (the batch's
+/// single-range case calls it inside its own: `mem.unwrap_deferred` was
+/// counted twice there).
+fn unwrap_deferred_one(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
-    let removed = {
-        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWUnwrapDeferred, crate::diag_time::locks::BUILDING_W);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let removed = unwrap_deferred_locked(|map| {
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
-    };
+        remove_in(map, at, len)
+    });
+    let _f = crate::diag_time::phase(crate::diag_time::Slot::MemUnwrapDeferredFinish);
     finish_deferred_removed(removed)
+}
+
+/// mac: `remove` under BUILDING.write and WRAPS.write, their waits
+/// and the removal timed into `mem.unwrap_deferred.*`; a take that removed
+/// nothing is counted (`.empty`, and `uwd=` of `crate::diag_maps`).
+fn unwrap_deferred_locked(remove: impl FnOnce(&mut BTreeMap<usize, Wrap>) -> Removed) -> Removed {
+    use crate::diag_time::{self as dt, Slot};
+    let _building = dt::write_held_building(&BUILDING, Slot::HoldBuildingW, Slot::HoldBuildingWUnwrapDeferred, Slot::MemUnwrapDeferredBuildingWait);
+    let mut map = dt::write(&WRAPS, Slot::MemUnwrapDeferredWrapsWait);
+    let r = dt::phase(Slot::MemUnwrapDeferredRemove);
+    let removed = remove(&mut map);
+    // The removal's own clock reads (MACBOX_DIAG_PHASES) give the empty
+    // take's time; without them it is counted with no time.
+    let took = r.finish();
+    if dt::on() {
+        let empty = removed.is_empty();
+        if empty {
+            dt::add_ticks(Slot::MemUnwrapDeferredEmpty, took.map_or(0, |(start, end)| end.saturating_sub(start)));
+        }
+        crate::diag_maps::unwrap_take(empty);
+    }
+    removed
 }
 
 /// Batched version of [`unwrap_deferred`] for an `XMemUnmap` spanning many
 /// physical-page views: acquires `BUILDING.write`, `WRAPS.write`, and
 /// `SPANS.write` once across all coalesced intervals instead of once per page.
 pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
-    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemUnwrapDeferred);
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemUnwrapDeferred);
     if ranges.is_empty() {
         return None;
     }
     if ranges.len() == 1 {
         let (at, len) = ranges[0];
-        return unwrap_deferred(at, len);
+        return unwrap_deferred_one(at, len);
     }
     super::metal()?;
     let intervals = coalesce_ranges(ranges);
     if intervals.is_empty() {
         return None;
     }
-    let removed = {
-        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWUnwrapDeferred, crate::diag_time::locks::BUILDING_W);
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_intervals_in(&mut map, &intervals)
-    };
+    let removed = unwrap_deferred_locked(|map| remove_intervals_in(map, &intervals));
+    let _f = crate::diag_time::phase(crate::diag_time::Slot::MemUnwrapDeferredFinish);
     finish_deferred_removed(removed)
 }
 
@@ -1919,7 +1946,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = crate::diag_time::write(&SPANS, crate::diag_time::Slot::MemRemoveSpansWait);
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         let mut gone: Vec<(usize, usize)> = Vec::new();
         for &(at, end) in intervals {
@@ -1938,7 +1965,10 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                {
+                    let _g = crate::diag_time::phase(crate::diag_time::Slot::MemRemoveWrapGone);
+                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                }
                 if w.owned {
                     removed.wraps.push(w);
                 }
@@ -1970,7 +2000,10 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 }
                 exposed = was_exposed;
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+            let views = {
+                let _g = crate::diag_time::phase(crate::diag_time::Slot::MemRemoveWrapGone);
+                crate::descriptor::metal::wrap_gone(w.wrap_id)
+            };
             let touched = w.touched.load(Ordering::Acquire);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;

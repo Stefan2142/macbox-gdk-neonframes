@@ -85,7 +85,17 @@ enum {
     BT_CB_COMMIT, BT_EVENT_WAIT, BT_COMPILER_WAIT, BT_NEXT_DRAWABLE,
     BT_MFX_ENCODE, BT_ARCHIVE_ADD, BT_ARCHIVE_SAVE,
     // MACBOX_METAL_RES_EAGER's helper commits (the submit/present path's stay above).
-    BT_RES_COMMIT_EAGER_MAIN, BT_RES_COMMIT_EAGER_WRAPS, BT_COUNT
+    BT_RES_COMMIT_EAGER_MAIN, BT_RES_COMMIT_EAGER_WRAPS,
+    // the submit and present calls' parts (also handed
+    // back per call in their argument structs: `ph`). submit_lock is the
+    // wait for the submit lock (submit), present_lock the present's wait for
+    // it; cb_new a new command buffer (a wait when the queue's in-flight
+    // limit is reached); res_lock a wait for the residency lock on those
+    // paths; k_* the submit's command stream by kind, each command timed from
+    // its start to the next's (encoder changes it caused included).
+    BT_SUBMIT, BT_SUBMIT_LOCK, BT_PRESENT, BT_PRESENT_LOCK, BT_CB_NEW, BT_RES_LOCK,
+    BT_K_DRAW, BT_K_DISPATCH, BT_K_INDIRECT, BT_K_COPY, BT_K_PASS, BT_K_STATE, BT_K_UPSCALE,
+    BT_COUNT
 };
 static const char *const bt_names[BT_COUNT] = {
     "res_commit_main", "res_commit_wraps", "res_add", "res_remove",
@@ -93,6 +103,8 @@ static const char *const bt_names[BT_COUNT] = {
     "cb_commit", "event_wait", "compiler_wait", "next_drawable",
     "mfx_encode", "archive_add", "archive_save",
     "res_commit_eager_main", "res_commit_eager_wraps",
+    "submit", "submit_lock", "present", "present_lock", "cb_new", "res_lock",
+    "k_draw", "k_dispatch", "k_indirect", "k_copy", "k_pass", "k_state", "k_upscale",
 };
 struct btimer { _Atomic u64 n, ns, max, fn, fns, fmax; };
 static struct btimer btimers[BT_COUNT];
@@ -103,6 +115,9 @@ static struct btimer btimers[BT_COUNT];
 static _Atomic u64 bt_slow[BT_SLOW_RING][5];
 static _Atomic u64 bt_slow_head;
 static int bt_on = -1;
+// MACBOX_DIAG_PHASES=1 (with the call timers): the submit's per-command
+// k_* timing (one clock read per stream command, under the submit lock).
+static int bt_kinds;
 static mach_timebase_info_data_t bt_base;
 
 static inline u64 bt_begin(void)
@@ -111,6 +126,8 @@ static inline u64 bt_begin(void)
         const char *v = getenv("MACBOX_METAL_STATS");
         mach_timebase_info(&bt_base);
         bt_on = (v && v[0] && atoi(v) != 0) ? 1 : 0;
+        const char *k = getenv("MACBOX_DIAG_PHASES");
+        bt_kinds = bt_on && k && k[0] && atoi(k) != 0;
     }
     return bt_on ? mach_absolute_time() : 0;
 }
@@ -121,9 +138,10 @@ static inline void bt_max(_Atomic u64 *m, u64 v)
     while (v > prev && !atomic_compare_exchange_weak_explicit(m, &prev, v, memory_order_relaxed, memory_order_relaxed)) {}
 }
 
-static inline void bt_end(int k, u64 t0)
+// Returns the call's ns (0 with the timers off).
+static inline u64 bt_end(int k, u64 t0)
 {
-    if (!t0) return;
+    if (!t0) return 0;
     u64 t1 = mach_absolute_time();
     u64 ns = (t1 - t0) * bt_base.numer / bt_base.denom;
     struct btimer *b = &btimers[k];
@@ -133,7 +151,10 @@ static inline void bt_end(int k, u64 t0)
     atomic_fetch_add_explicit(&b->fn, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&b->fns, ns, memory_order_relaxed);
     bt_max(&b->fmax, ns);
-    if (ns >= 1000000ull) {
+    // The ring of slow calls keeps the older kinds only (the submit and
+    // present calls' parts are whole calls or nested parts: they would push
+    // those out).
+    if (ns >= 1000000ull && k < BT_SUBMIT) {
         u64 idx = atomic_fetch_add_explicit(&bt_slow_head, 1, memory_order_relaxed);
         _Atomic u64 *e = bt_slow[idx % BT_SLOW_RING];
         u64 tid = 0;
@@ -145,6 +166,26 @@ static inline void bt_end(int k, u64 t0)
         atomic_store_explicit(&e[4], tid, memory_order_relaxed);
         atomic_store_explicit(&e[0], idx + 1, memory_order_release);
     }
+    return ns;
+}
+
+// `n` calls of kind `k` totalling `ns`, the longest `max` (no slow-ring entry).
+static void bt_add(int k, u64 n, u64 ns, u64 max)
+{
+    if (!n) return;
+    struct btimer *b = &btimers[k];
+    atomic_fetch_add_explicit(&b->n, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->ns, ns, memory_order_relaxed);
+    bt_max(&b->max, max);
+    atomic_fetch_add_explicit(&b->fn, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->fns, ns, memory_order_relaxed);
+    bt_max(&b->fmax, max);
+}
+
+// ns since `t0` (a `bt_begin`), not counted anywhere.
+static inline u64 bt_since(u64 t0)
+{
+    return t0 ? (mach_absolute_time() - t0) * bt_base.numer / bt_base.denom : 0;
 }
 
 // The 5 s line of the call timers: `name=n/total_ms/max_ms` for each kind
@@ -165,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2051,6 +2092,10 @@ struct present_args {
     u64 calls[BT_COUNT][3];
     u64 slow_n, slow_lost;
     u64 slow[BT_SLOW_OUT][4];
+    // this call's parts (ns): submit-lock wait, nextDrawable, new
+    // command buffers, residency-lock waits, residency commits, MetalFX
+    // frame-generation encode, commits.
+    u64 ph[7];
 };
 static u64 bt_slow_read;
 // Fills `a`'s call timers (one caller at a time: the presenting thread).
@@ -2090,6 +2135,8 @@ static NTSTATUS present(void *p)
     @autoreleasepool {
         bt_hand_out(a);
         if (!layer) return 0;
+        u64 bt_pr = bt_begin();
+        for (int i = 0; i < 7; i++) a->ph[i] = 0;
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
@@ -2098,10 +2145,10 @@ static NTSTATUS present(void *p)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 bt_1654 = bt_begin();
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
-        bt_end(BT_NEXT_DRAWABLE, bt_1654);
+        a->ph[1] += bt_end(BT_NEXT_DRAWABLE, bt_1654);
         u64 bt_1655 = bt_begin();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
-        bt_end(BT_NEXT_DRAWABLE, bt_1655);
+        a->ph[1] += bt_end(BT_NEXT_DRAWABLE, bt_1655);
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
             drawable_interp = nil;
@@ -2135,7 +2182,9 @@ static NTSTATUS present(void *p)
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
+        u64 bt_pl = bt_begin();
         pthread_mutex_lock(&submit_lock);
+        a->ph[0] += bt_end(BT_PRESENT_LOCK, bt_pl);
         id<MTLTexture> present_src = src;
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
@@ -2189,8 +2238,12 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
+                                u64 bt_rl = bt_begin();
                                 os_unfair_lock_lock(&residency_lock);
+                                a->ph[3] += bt_end(BT_RES_LOCK, bt_rl);
+                                u64 bt_rc = bt_begin();
                                 commit_residency_locked(0);
+                                a->ph[4] += bt_since(bt_rc);
                                 os_unfair_lock_unlock(&residency_lock);
 
                                 u64 now_fg = now_ns();
@@ -2216,7 +2269,9 @@ static NTSTATUS present(void *p)
                                 float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
                                 float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
 
+                                u64 bt_cn = bt_begin();
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                a->ph[2] += bt_end(BT_CB_NEW, bt_cn);
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 [fg_blit waitForFence:fence];
                                 if (rfence_armed) {
@@ -2254,7 +2309,7 @@ static NTSTATUS present(void *p)
                                 fg.fence = fence;
                                 u64 bt_1806 = bt_begin();
                                 [fg encodeToCommandBuffer:cb_interp];
-                                bt_end(BT_MFX_ENCODE, bt_1806);
+                                a->ph[5] += bt_end(BT_MFX_ENCODE, bt_1806);
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -2330,7 +2385,7 @@ static NTSTATUS present(void *p)
                                 attach_residency(cb_interp);
                                 u64 bt_1880 = bt_begin();
                                 [cb_interp commit];
-                                bt_end(BT_CB_COMMIT, bt_1880);
+                                a->ph[6] += bt_end(BT_CB_COMMIT, bt_1880);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame.
@@ -2366,10 +2421,16 @@ static NTSTATUS present(void *p)
                 drawable_interp = nil;
             }
         }
+        u64 bt_cn2 = bt_begin();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        a->ph[2] += bt_end(BT_CB_NEW, bt_cn2);
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
+            u64 bt_rl2 = bt_begin();
             os_unfair_lock_lock(&residency_lock);
+            a->ph[3] += bt_end(BT_RES_LOCK, bt_rl2);
+            u64 bt_rc2 = bt_begin();
             commit_residency_locked(0);
+            a->ph[4] += bt_since(bt_rc2);
             os_unfair_lock_unlock(&residency_lock);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
@@ -2439,14 +2500,18 @@ static NTSTATUS present(void *p)
         attach_residency(commands);
         u64 bt_1987 = bt_begin();
         [commands commit];
-        bt_end(BT_CB_COMMIT, bt_1987);
+        a->ph[6] += bt_end(BT_CB_COMMIT, bt_1987);
+        u64 bt_rl3 = bt_begin();
         os_unfair_lock_lock(&residency_lock);
+        a->ph[3] += bt_end(BT_RES_LOCK, bt_rl3);
         {
             u64 r0 = stats_enabled() ? now_ns() : 0;
+            u64 bt_rc3 = bt_begin();
             if (commit_residency_locked((a->frame & 31) == 0 ? 1 : 64) && stats_enabled()) {
                 gstats.res_commits++;
                 gstats.res_commit_ns += now_ns() - r0;
             }
+            a->ph[4] += bt_since(bt_rc3);
         }
         os_unfair_lock_unlock(&residency_lock);
         stats_maybe_report_locked();
@@ -2457,6 +2522,7 @@ static NTSTATUS present(void *p)
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
+        bt_end(BT_PRESENT, bt_pr);
     }
     return 0;
 }
@@ -4070,7 +4136,26 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+// a stream command's kind class for the submit's k_* timers
+// (0 draw, 1 dispatch, 2 indirect, 3 copy, 4 pass, 5 state, 6 upscale).
+static inline int bt_kclass(u64 kind)
+{
+    switch (kind) {
+    case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY: return 0;
+    case K_DISPATCH: case K_CLEAR_UAV: case K_EXPAND_RECTS_INDIRECT: return 1;
+    case K_INDIRECT: return 2;
+    case K_COPY: case K_FILL: case K_UPLOAD: case K_DOWNLOAD: case K_COPY_TEXTURE: case K_RESOLVE: case K_SYNC_DEPTH: return 3;
+    case K_PASS: case K_END_PASS: return 4;
+    case K_SPATIAL_UPSCALE: case K_TEMPORAL_UPSCALE: case K_METALFX_INTERPOLATE: return 6;
+    default: return 5;
+    }
+}
+
+// `ph` = this call's parts (ns): submit-lock wait, new command
+// buffers, residency-lock waits, residency commits, the command stream by
+// kind (draw, dispatch, indirect, copy, pass, state, upscale), commits.
+enum { SP_LOCK, SP_CB_NEW, SP_RES_LOCK, SP_RES_COMMIT, SP_K0, SP_CB_COMMIT = SP_K0 + 7, SP_COUNT };
+struct submit_args { u64 stream, words, ok, serial, bad; u64 ph[SP_COUNT]; };
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -4078,8 +4163,19 @@ static NTSTATUS submit(void *p)
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
+        u64 bt_sub = bt_begin();
+        u64 *sph = a->ph;
+        for (int i = 0; i < SP_COUNT; i++) sph[i] = 0;
+        // k_nested: the residency and command-buffer parts timed inside the
+        // current command (FLUSH_RESIDENCY / FLUSH_PRE_MFX), taken off its k_* time.
+        u64 kn[7] = {0}, kmax[7] = {0}, k_t0 = 0, k_nested = 0;
+        int k_prev = -1;
+        u64 bt_sl = bt_begin();
         pthread_mutex_lock(&submit_lock);
+        sph[SP_LOCK] += bt_end(BT_SUBMIT_LOCK, bt_sl);
+        u64 bt_cn = bt_begin();
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        sph[SP_CB_NEW] += bt_end(BT_CB_NEW, bt_cn);
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -4197,12 +4293,19 @@ static NTSTATUS submit(void *p)
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
 #define FLUSH_RESIDENCY() do { \
+            u64 _rl = bt_begin(); \
             os_unfair_lock_lock(&residency_lock); \
+            u64 _rlns = bt_end(BT_RES_LOCK, _rl); \
+            sph[SP_RES_LOCK] += _rlns; \
             u64 _r0 = st_on ? now_ns() : 0; \
+            u64 _rc = bt_begin(); \
             if (commit_residency_locked(0)) { \
                 if (st_on) st_rcom_ns += now_ns() - _r0; \
                 st_rcom++; \
             } \
+            u64 _rcns = bt_since(_rc); \
+            sph[SP_RES_COMMIT] += _rcns; \
+            k_nested += _rlns + _rcns; \
             os_unfair_lock_unlock(&residency_lock); \
         } while (0)
 #define FLUSH_PRE_MFX() do { \
@@ -4228,8 +4331,8 @@ static NTSTATUS submit(void *p)
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
-                { u64 bt_pre = bt_begin(); [_pre_cb commit]; bt_end(BT_CB_COMMIT, bt_pre); } \
-                commands = [queue commandBufferWithUnretainedReferences]; \
+                { u64 bt_pre = bt_begin(); [_pre_cb commit]; u64 _c = bt_end(BT_CB_COMMIT, bt_pre); sph[SP_CB_COMMIT] += _c; k_nested += _c; } \
+                { u64 bt_cn2 = bt_begin(); commands = [queue commandBufferWithUnretainedReferences]; u64 _c = bt_end(BT_CB_NEW, bt_cn2); sph[SP_CB_NEW] += _c; k_nested += _c; } \
                 cb_encoded = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
@@ -4363,6 +4466,20 @@ static NTSTATUS submit(void *p)
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
+            // the previous command's time, by kind (one clock read per command).
+            if (bt_sub && bt_kinds) {
+                u64 k_t = mach_absolute_time();
+                if (k_prev >= 0) {
+                    u64 ns = (k_t - k_t0) * bt_base.numer / bt_base.denom;
+                    ns -= ns < k_nested ? ns : k_nested;
+                    sph[SP_K0 + k_prev] += ns;
+                    kn[k_prev]++;
+                    if (ns > kmax[k_prev]) kmax[k_prev] = ns;
+                }
+                k_prev = bt_kclass(kind);
+                k_t0 = k_t;
+                k_nested = 0;
+            }
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             switch (kind) {
@@ -6001,6 +6118,15 @@ static NTSTATUS submit(void *p)
         END_COMPUTE
         END_BLIT
         END_RENDER
+        // the last command (and the encoders' ends), then the kinds' totals.
+        if (bt_sub && bt_kinds && k_prev >= 0) {
+            u64 ns = bt_since(k_t0);
+            ns -= ns < k_nested ? ns : k_nested;
+            sph[SP_K0 + k_prev] += ns;
+            kn[k_prev]++;
+            if (ns > kmax[k_prev]) kmax[k_prev] = ns;
+        }
+        for (int k = 0; k < 7; k++) bt_add(BT_K_DRAW + k, kn[k], sph[SP_K0 + k], kmax[k]);
         free(clamped_at);
         free(rect_offs);
 #undef GPROF_CPIPE
@@ -6024,14 +6150,19 @@ static NTSTATUS submit(void *p)
             note_submit_release();
             pthread_mutex_unlock(&submit_lock);
             res_grave_flush();
+            bt_end(BT_SUBMIT, bt_sub);
             return 0;
         }
+        u64 bt_rl = bt_begin();
         os_unfair_lock_lock(&residency_lock);
+        sph[SP_RES_LOCK] += bt_end(BT_RES_LOCK, bt_rl);
         u64 r0 = st_on ? now_ns() : 0;
+        u64 bt_rc = bt_begin();
         if (commit_residency_locked(0)) {
             if (st_on) st_rcom_ns += now_ns() - r0;
             st_rcom++;
         }
+        sph[SP_RES_COMMIT] += bt_since(bt_rc);
         os_unfair_lock_unlock(&residency_lock);
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
@@ -6195,12 +6326,13 @@ static NTSTATUS submit(void *p)
         attach_residency(commands);
         u64 bt_5702 = bt_begin();
         [commands commit];
-        bt_end(BT_CB_COMMIT, bt_5702);
+        sph[SP_CB_COMMIT] += bt_end(BT_CB_COMMIT, bt_5702);
         note_submit_release();
         pthread_mutex_unlock(&submit_lock);
         res_grave_flush();
         a->serial = serial;
         a->ok = 1;
+        bt_end(BT_SUBMIT, bt_sub);
     }
     return 0;
 }
@@ -6721,6 +6853,44 @@ static NTSTATUS thread_cpu(void *p)
     return 0;
 }
 
+/* The process's and the machine's VM counters for the slow-step report of
+   the diagnostic build (crates/gdk-gpu/src/diag_step.rs, `vm=`), read once
+   per present: task_info(TASK_EVENTS_INFO) (faults, pageins, cow_faults,
+   csw: 32-bit) and host_statistics64(HOST_VM_INFO64) (pageins,
+   decompressions, compressions, swapins). ok: bit 0 / bit 1 per read. */
+struct task_events_args {
+    u64 v[8];
+    u64 ok;
+};
+
+static NTSTATUS task_events(void *p)
+{
+    struct task_events_args *a = p;
+    static mach_port_t host;
+    task_events_info_data_t ev;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = TASK_EVENTS_INFO_COUNT;
+    a->ok = 0;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &n) == KERN_SUCCESS) {
+        a->v[0] = (u64)(uint32_t)ev.faults;
+        a->v[1] = (u64)(uint32_t)ev.pageins;
+        a->v[2] = (u64)(uint32_t)ev.cow_faults;
+        a->v[3] = (u64)(uint32_t)ev.csw;
+        a->ok |= 1;
+    }
+    if (!host)
+        host = mach_host_self();
+    n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) == KERN_SUCCESS) {
+        a->v[4] = vm.pageins;
+        a->v[5] = vm.decompressions;
+        a->v[6] = vm.compressions;
+        a->v[7] = vm.swapins;
+        a->ok |= 2;
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6742,6 +6912,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     archive_stats,
     set_thread_qos,
     thread_cpu,
+    task_events,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

@@ -862,7 +862,8 @@ fn workers() {
                             continue;
                         }
                         let res = {
-                            let _t = dt::scope(Slot::SwBatchCommit);
+                            // mac: a slow-step probe; the bridge's parts are `sw.batch.commit.*`.
+                            let _t = dt::probed(Slot::SwBatchCommit);
                             m.submit_words(&words)
                         };
                         drop(keep_bytes);

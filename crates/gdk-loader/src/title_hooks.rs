@@ -24,8 +24,10 @@
 //! warn line naming it); the others are. `every=F/P`: per thread, the first
 //! F calls and then every P-th are logged (all calls are counted).
 //! `when=<field>`: the event is kept only when that field could be read and
-//! is not 0. Fields are evaluated in order, at the hook (before the
-//! original runs); a name starting with `_` is computed but not logged.
+//! is not 0 (the fields after it are not evaluated for a dropped event, so
+//! a cheap filter field placed first saves the others' memory reads).
+//! Fields are evaluated in order, at the hook (before the original runs);
+//! a name starting with `_` is computed but not logged.
 //!
 //! An expression: numbers (`0x..` or decimal), registers (`rax rbx rcx rdx
 //! rsi rdi rbp r8`..`r15 rflags`, `xmm0`..`xmm5` = their low quadword),
@@ -84,8 +86,18 @@
 //! (`gs:[0x30]`, then `+0x48`): Wine on macOS keeps only a few TEB fields
 //! reachable at `gs` itself. Time is `rdtsc` (also under Rosetta), turned
 //! into microseconds by the writer. A low-priority writer thread drains
-//! the rings every 25 ms, at most one ring's worth per ring and pass, and
-//! writes its text out every 1 MiB. That writer, not the observer, asks
+//! the rings every 25 ms (2 ms after a pass that found a ring at least a
+//! quarter full), at most one ring's worth per ring and pass, and writes
+//! its text out every 1 MiB.
+//!
+//! Ring size: `MACBOX_TITLE_HOOKS_RING=<events>` per thread
+//! (default 1024; rounded up to a power of two, 64..=65536). An event is
+//! 232 bytes: 232 KiB a thread by default, 3.6 MiB at 16384, 14.5 MiB at
+//! 65536. All 32 rings are made at install from zeroed memory that is not
+//! written then, so a ring's pages become resident only as its thread's
+//! events reach them (worst case 32 x the ring). The log's
+//! `# rings events=<n> event_bytes=232 bytes_per_thread=<n> threads=32`
+//! line says what was made. That writer, not the observer, asks
 //! Wine for thread start addresses. When no hook is placed, neither the
 //! rings nor the writer are made.
 
@@ -559,6 +571,15 @@ impl Event {
 pub fn fill(h: &HookSpec, m: &impl Machine, img: u64, ev: &mut Event) -> bool {
     ev.valid = 0;
     for (i, f) in h.fields.iter().enumerate() {
+        // mac: past the `when=` field, a no stops the evaluation
+        // (the event is dropped anyway): a filter field first keeps the
+        // memory reads of the others off the calls it drops.
+        if let Some(w) = h.when
+            && i == usize::from(w) + 1
+            && !(ev.valid & (1 << w) != 0 && ev.vals[usize::from(w)] != 0)
+        {
+            return false;
+        }
         let Some(v) = eval(&f.prog, m, img, &ev.vals, ev.valid) else { continue };
         if let Fmt::Bytes { len, at } = f.fmt {
             let Some(out) = ev.hex.get_mut(usize::from(at)..usize::from(at) + usize::from(len)) else { continue };
@@ -609,9 +630,39 @@ pub fn format_fields(h: &HookSpec, ev: &Event, base: u64, size: u64, out: &mut S
 /// Threads with their own ring; calls of later threads are only counted
 /// (`nothread`).
 pub const THREADS: usize = 32;
-/// Events per ring (a power of two). Also the most the writer takes from
-/// one ring per pass.
+/// Events per ring by default (a power of two). A ring's size is also the
+/// most the writer takes from it per pass.
 pub const RING: usize = 1024;
+/// mac: the bounds of `MACBOX_TITLE_HOOKS_RING` ([`ring_events`]):
+/// 64 events, and 65,536 (14.5 MiB of events per thread).
+pub const RING_MIN: usize = 64;
+pub const RING_MAX: usize = 1 << 16;
+/// mac: the writer's pause between passes, and the shorter one
+/// after a pass that found a ring at least a quarter full.
+const PASS_MS: u64 = 25;
+const BUSY_PASS_MS: u64 = 2;
+
+/// mac: events per ring for `MACBOX_TITLE_HOOKS_RING`'s value:
+/// rounded up to a power of two, clamped to [`RING_MIN`]..=[`RING_MAX`];
+/// [`RING`] when unset, empty or not a number.
+pub fn ring_events(v: Option<&str>) -> usize {
+    match v.map(str::trim).filter(|v| !v.is_empty()).and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) => (n.min(RING_MAX as u64) as usize).next_power_of_two().clamp(RING_MIN, RING_MAX),
+        None => RING,
+    }
+}
+
+/// mac: the memory of one ring's events (one per thread that runs
+/// a hook; [`THREADS`] rings are made, their pages touched as they fill).
+pub fn ring_bytes(events: usize) -> usize {
+    events * size_of::<Event>()
+}
+
+/// mac: the writer's pause after a pass whose largest drain was
+/// `most` events of rings of `events`.
+pub fn pass_pause_ms(most: u64, events: usize) -> u64 {
+    if most * 4 >= events as u64 { BUSY_PASS_MS } else { PASS_MS }
+}
 /// A thread's cached ring ([`Rings::ring_of`]): not looked up yet.
 const MINE_UNSET: u32 = 0;
 /// Every ring was taken when the thread first looked.
@@ -623,6 +674,8 @@ const MINE_NONE: u32 = u32::MAX;
 /// changes.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Ring {
+    /// Its events (a power of two).
+    cap: u64,
     owner: AtomicU32,
     head: AtomicU64,
     tail: AtomicU64,
@@ -639,15 +692,35 @@ unsafe impl Sync for Ring {}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Ring {
-    fn new() -> Ring {
+    /// A ring of `events` (a power of two; see [`ring_events`]). Its
+    /// events are zeroed memory, made without writing them (fresh pages:
+    /// resident only once the producer reaches them).
+    fn new(events: usize) -> Ring {
+        let events = events.next_power_of_two().max(1);
+        let layout = std::alloc::Layout::array::<UnsafeCell<Event>>(events).expect("ring size");
+        // SAFETY: `layout` is not zero-sized (`Event` is not, and `events` >= 1).
+        let at = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<UnsafeCell<Event>>();
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         Ring {
+            cap: events as u64,
             owner: AtomicU32::new(0),
             head: AtomicU64::new(0),
             tail: AtomicU64::new(0),
             drops: AtomicU64::new(0),
             calls: std::array::from_fn(|_| AtomicU64::new(0)),
-            ev: (0..RING).map(|_| UnsafeCell::new(Event::ZERO)).collect(),
+            // SAFETY: `at` is a fresh global allocation of `layout`, as a
+            // boxed slice of `events` elements expects; `Event` is plain
+            // integers (`Event::ZERO` is all zero bits), and `UnsafeCell`
+            // adds nothing to its layout.
+            ev: unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(at, events)) },
         }
+    }
+
+    /// Its size in events.
+    pub fn events(&self) -> usize {
+        self.cap as usize
     }
 
     /// The thread id that claimed the ring (0: free).
@@ -679,11 +752,11 @@ impl Ring {
     fn produce(&self, fill: impl FnOnce(&mut Event) -> bool) {
         let head = self.head.load(Relaxed);
         let tail = self.tail.load(Acquire);
-        if tail > head || head - tail >= RING as u64 {
+        if tail > head || head - tail >= self.cap {
             self.drops.fetch_add(1, Relaxed);
             return;
         }
-        let Some(cell) = self.ev.get(head as usize & (RING - 1)) else { return };
+        let Some(cell) = self.ev.get((head & (self.cap - 1)) as usize) else { return };
         // SAFETY: the slot at `head` is outside [tail, head): the writer
         // does not read it until the Release store below.
         if fill(unsafe { &mut *cell.get() }) {
@@ -691,21 +764,21 @@ impl Ring {
         }
     }
 
-    /// Writer: hands at most [`RING`] published events to `each`, oldest
+    /// Writer: hands at most a ring's worth of published events to `each`, oldest
     /// first, then frees their slots; `Err(lost)` without reading any when
     /// head and tail are inconsistent (head below tail, or more than a
     /// ring apart): the ring is reset (tail moved to head).
     fn drain(&self, mut each: impl FnMut(&Event)) -> Result<u64, u64> {
         let head = self.head.load(Acquire);
         let tail = self.tail.load(Relaxed);
-        if head < tail || head - tail > RING as u64 {
+        if head < tail || head - tail > self.cap {
             self.tail.store(head, Release);
             return Err(head.abs_diff(tail));
         }
-        let end = head.min(tail + RING as u64);
+        let end = head.min(tail + self.cap);
         let mut at = tail;
         while at < end {
-            let Some(cell) = self.ev.get(at as usize & (RING - 1)) else { break };
+            let Some(cell) = self.ev.get((at & (self.cap - 1)) as usize) else { break };
             // SAFETY: published by the producer (the Acquire load of head).
             let ev = unsafe { *cell.get() };
             at += 1;
@@ -724,8 +797,9 @@ pub struct Rings {
 }
 
 impl Rings {
-    pub fn new(n: usize) -> Rings {
-        Rings { rings: (0..n).map(|_| Ring::new()).collect(), nothread: AtomicU64::new(0), notid: AtomicU64::new(0) }
+    /// `n` rings of `events` each.
+    pub fn new(n: usize, events: usize) -> Rings {
+        Rings { rings: (0..n).map(|_| Ring::new(events)).collect(), nothread: AtomicU64::new(0), notid: AtomicU64::new(0) }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Ring> {
@@ -976,8 +1050,11 @@ mod run {
         let (mut events, mut resets, mut foreign, mut last_s) = (0u64, 0u64, 0u64, 0u64);
         let mut npt = 1.0f64;
         let mut open = true;
+        // mac: the next pause; shorter while a ring fills fast.
+        let mut pause_ms = PASS_MS;
+        let events_per_ring = rt.rings.iter().next().map_or(RING, Ring::events);
         while open {
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
             if PAUSE.load(Acquire) {
                 PAUSED.store(true, Release);
                 continue;
@@ -990,6 +1067,7 @@ mod run {
             }
             let us = |t: u64| (t.wrapping_sub(rt.tsc0) as f64 * npt / 1000.0) as u64;
             text.clear();
+            let mut most = 0u64;
             for (i, r) in rt.rings.iter().enumerate() {
                 let owner = r.owner();
                 if owner == 0 {
@@ -1005,7 +1083,7 @@ mod run {
                         None => writeln!(text, "T {owner} start=? ring={i}"),
                     };
                 }
-                // At most RING events per ring and pass; the text is
+                // At most a ring's worth per ring and pass; the text is
                 // written out whenever it reaches TEXT_FLUSH.
                 let res = r.drain(|ev| {
                     let h = rt.hooks.get(ev.hook as usize);
@@ -1022,11 +1100,15 @@ mod run {
                         text.clear();
                     }
                 });
-                if let Err(lost) = res {
-                    resets += 1;
-                    let _ = writeln!(text, "# ring {i} (thread {owner}) reset: head and tail {lost} apart");
+                match res {
+                    Ok(n) => most = most.max(n),
+                    Err(lost) => {
+                        resets += 1;
+                        let _ = writeln!(text, "# ring {i} (thread {owner}) reset: head and tail {lost} apart");
+                    }
                 }
             }
+            pause_ms = pass_pause_ms(most, events_per_ring);
             let now = t0.elapsed().as_micros() as u64;
             if stop || now >= last_s + 5_000_000 {
                 last_s = now;
@@ -1059,6 +1141,7 @@ mod run {
         };
         let set = std::env::var("MACBOX_TITLE_HOOKS_SET").ok().filter(|v| !v.is_empty());
         let cap_mb = std::env::var("MACBOX_TITLE_HOOKS_MAX_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(CAP_MB);
+        let ring = ring_events(std::env::var("MACBOX_TITLE_HOOKS_RING").ok().as_deref());
         let spec = match std::fs::read_to_string(&spec_path) {
             Ok(t) => t,
             Err(e) => {
@@ -1066,14 +1149,16 @@ mod run {
                 return Some(format!("off: {spec_path}: {e}"));
             }
         };
-        Some(install(base, size, frame, &spec, set.as_deref(), &path, cap_mb.saturating_mul(1 << 20)))
+        Some(install(base, size, frame, &spec, set.as_deref(), &path, cap_mb.saturating_mul(1 << 20), ring))
     }
 
     /// Parses `spec` (only the hooks of `set`), places its hooks on
     /// `[base, base + size)`, and when at least one is placed, starts the
-    /// rings and the writer to `path` (at most `cap` bytes). When none is,
-    /// the log gets its header and the refusals, and nothing else is made.
-    pub(crate) fn install(base: u64, size: u64, frame: fn() -> u64, spec: &str, set: Option<&str>, path: &str, cap: u64) -> String {
+    /// rings (`ring` events each, [`ring_events`]) and the writer to `path`
+    /// (at most `cap` bytes). When none is, the log gets its header and the
+    /// refusals, and nothing else is made.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install(base: u64, size: u64, frame: fn() -> u64, spec: &str, set: Option<&str>, path: &str, cap: u64, ring: usize) -> String {
         let hooks = match parse_spec(spec, set) {
             Ok(h) => h,
             Err(e) => {
@@ -1134,8 +1219,13 @@ mod run {
             sink.put(&head);
             return format!("0 of {total} placed -> {path} (no buffers, no writer)");
         }
+        let per_thread = ring_bytes(ring);
+        head += &format!(
+            "# rings events={ring} event_bytes={} bytes_per_thread={per_thread} threads={THREADS} (MACBOX_TITLE_HOOKS_RING)\n",
+            size_of::<Event>()
+        );
         sink.put(&head);
-        let rt = Rt { base, size, hooks, rings: Rings::new(THREADS), frame, tsc0 };
+        let rt = Rt { base, size, hooks, rings: Rings::new(THREADS, ring), frame, tsc0 };
         if RT.set(rt).is_err() {
             return "off: already installed".into();
         }
@@ -1143,7 +1233,12 @@ mod run {
         if let Err(e) = std::thread::Builder::new().name("macbox title hooks".into()).spawn(move || writer(rt, sink, t0)) {
             tracing::warn!(error = %e, "MACBOX_TITLE_HOOKS: no writer thread; events stay in the buffers");
         }
-        format!("{ok} of {total} placed ({}) -> {path}, log cap {} MiB", names.join(","), cap >> 20)
+        format!(
+            "{ok} of {total} placed ({}) -> {path}, log cap {} MiB, ring {ring} events ({} KiB per hooked thread, at most {THREADS} threads)",
+            names.join(","),
+            cap >> 20,
+            per_thread >> 10
+        )
     }
 }
 
@@ -1290,7 +1385,7 @@ mod tests {
     #[test]
     fn rings_are_claimed_once_per_thread_and_never_by_id_0() {
         use std::cell::Cell;
-        let rs = Rings::new(2);
+        let rs = Rings::new(2, RING);
         let (a, b, c, z) = (Cell::new(MINE_UNSET), Cell::new(MINE_UNSET), Cell::new(MINE_UNSET), Cell::new(MINE_UNSET));
         // Id 0: counted, no ring claimed, nothing cached.
         assert!(rs.ring_of(0, &z).is_none());
@@ -1312,7 +1407,7 @@ mod tests {
 
     #[test]
     fn a_full_ring_drops_and_counts_and_drain_takes_at_most_a_ring() {
-        let r = Ring::new();
+        let r = Ring::new(RING);
         r.produce(|_| false);
         assert_eq!((r.head.load(Relaxed), r.drops()), (0, 0));
         for i in 0..RING as u64 + 10 {
@@ -1332,8 +1427,49 @@ mod tests {
     }
 
     #[test]
+    fn ring_size_switch_rounds_clamps_and_defaults() {
+        assert_eq!(ring_events(None), RING);
+        assert_eq!(ring_events(Some("")), RING);
+        assert_eq!(ring_events(Some("lots")), RING);
+        assert_eq!(ring_events(Some(" 16384 ")), 16384);
+        assert_eq!(ring_events(Some("10000")), 16384);
+        assert_eq!(ring_events(Some("1")), RING_MIN);
+        assert_eq!(ring_events(Some("0")), RING_MIN);
+        assert_eq!(ring_events(Some("99999999999")), RING_MAX);
+        // An event is 232 bytes: the default ring is 232 KiB a thread, the largest 14.5 MiB.
+        assert_eq!(size_of::<Event>(), 232);
+        assert_eq!(ring_bytes(RING), 232 << 10);
+        assert_eq!(ring_bytes(RING_MAX), 232 << 16);
+        // The writer comes back sooner after a pass that drained a quarter of a ring.
+        assert_eq!(pass_pause_ms(0, RING), PASS_MS);
+        assert_eq!(pass_pause_ms(255, RING), PASS_MS);
+        assert_eq!(pass_pause_ms(256, RING), BUSY_PASS_MS);
+    }
+
+    #[test]
+    fn a_larger_ring_holds_more_before_dropping() {
+        let r = Ring::new(ring_events(Some("5000")));
+        assert_eq!(r.events(), 8192);
+        for i in 0..8192 + 3 {
+            r.produce(|ev| {
+                ev.n = i;
+                true
+            });
+        }
+        assert_eq!(r.drops(), 3);
+        let mut seen = Vec::new();
+        assert_eq!(r.drain(|e| seen.push(e.n)), Ok(8192));
+        assert_eq!(seen, (0..8192).collect::<Vec<_>>());
+        // Zeroed, unwritten slots read as `Event::ZERO`.
+        let fresh = Ring::new(RING_MIN);
+        // SAFETY: nobody else holds the ring.
+        let ev = unsafe { *fresh.ev[RING_MIN - 1].get() };
+        assert_eq!((ev.tsc, ev.n, ev.valid, ev.vals, ev.hex), (0, 0, 0, [0; FIELDS], [0; HEX]));
+    }
+
+    #[test]
     fn inconsistent_head_and_tail_reset_the_ring_without_spinning() {
-        let r = Ring::new();
+        let r = Ring::new(RING);
         // Head below tail: the old `while tail != head` ran ~2^64 times.
         r.head.store(5, Relaxed);
         r.tail.store(1 << 40, Relaxed);
@@ -1756,7 +1892,7 @@ macbox_th_leaf:
         let keep = std::env::var("MACBOX_TH_TEST_LOG").ok().filter(|v| !v.is_empty());
         let path = keep.clone().unwrap_or_else(|| std::env::temp_dir().join("macbox-title-hooks-test.txt").to_string_lossy().into_owned());
         let _ = std::fs::remove_file(&path);
-        let report = run::install(base, size, frame, &spec, None, &path, 1 << 30);
+        let report = run::install(base, size, frame, &spec, None, &path, 1 << 30, RING);
         println!("title hooks test: install: {report}");
         assert!(report.starts_with("2 of 2 placed"), "{report}");
         assert_ne!(bytes(f, 7), F_PROLOGUE, "entry not patched");

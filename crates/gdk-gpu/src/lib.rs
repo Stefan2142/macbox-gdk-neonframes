@@ -64,6 +64,14 @@ pub mod diag_gap;
 pub mod diag_trace;
 // mac: the DirectStorage request log (`MACBOX_DIAG_DS_REQUESTS=<file>`).
 pub mod diag_ds;
+// mac: slow-step lines with phases (`MACBOX_DIAG_STEPS`) and BUILDING's
+// histograms (`MACBOX_DIAG_BUILDING_HIST`), with the timers.
+pub mod diag_step;
+// mac: map and unmap calls by title call site and kind, with the timers.
+pub mod diag_maps;
+// mac: the per-texture upload record (`MACBOX_DIAG_UPLOAD_LOG`, with
+// `MACBOX_DIAG_UPLOAD_PROBES`).
+mod diag_uploads;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

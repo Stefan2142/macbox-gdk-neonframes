@@ -786,6 +786,8 @@ enum Step {
     GpuWait,
     Remapped,
     Aliased,
+    /// mac: registering the new view's Metal wrap.
+    Wrap,
 }
 
 thread_local! {
@@ -796,9 +798,13 @@ thread_local! {
 /// mac: times `step` of this thread's `PHYSICAL` holder until dropped
 /// (nothing for holders other than the two map calls, or with the timers
 /// off: one load).
-fn step(step: Step, size: usize) -> Option<gdk_gpu::diag_time::Scope> {
+fn step(step: Step, size: usize) -> Option<gdk_gpu::diag_time::Probed> {
     use gdk_gpu::diag_time::Slot;
     if !gdk_gpu::diag_time::on() {
+        return None;
+    }
+    // mac: the wrap step only with MACBOX_DIAG_PHASES.
+    if matches!(step, Step::Wrap) && !gdk_gpu::diag_time::phases_on() {
         return None;
     }
     let slot = match (HOLDER.with(|h| h.get())?, step) {
@@ -808,15 +814,18 @@ fn step(step: Step, size: usize) -> Option<gdk_gpu::diag_time::Scope> {
         (Holder::Map, Step::GpuWait) => Slot::HoldXmemPhysicalMapGpuWait,
         (Holder::Map, Step::Remapped) => Slot::HoldXmemPhysicalMapRemapped,
         (Holder::Map, Step::Aliased) => Slot::HoldXmemPhysicalMapAliased,
+        (Holder::Map, Step::Wrap) => Slot::HoldXmemPhysicalMapWrap,
         (Holder::MapAlias, Step::Unmap) => Slot::HoldXmemPhysicalMapAliasUnmap,
         (Holder::MapAlias, Step::WineMap) => Slot::HoldXmemPhysicalMapAliasWine,
         (Holder::MapAlias, Step::AliasView) => Slot::HoldXmemPhysicalMapAliasAliasView,
         (Holder::MapAlias, Step::GpuWait) => Slot::HoldXmemPhysicalMapAliasGpuWait,
         (Holder::MapAlias, Step::Remapped) => Slot::HoldXmemPhysicalMapAliasRemapped,
         (Holder::MapAlias, Step::Aliased) => Slot::HoldXmemPhysicalMapAliasAliased,
+        (Holder::MapAlias, Step::Wrap) => Slot::HoldXmemPhysicalMapAliasWrap,
         _ => return None,
     };
-    Some(gdk_gpu::diag_time::scope_with(slot, size as u64))
+    // mac: each step is also a slow-step probe (`MACBOX_DIAG_STEPS`).
+    Some(gdk_gpu::diag_time::probed_with(slot, size as u64))
 }
 
 /// `PHYSICAL` taken by `holder`: its wait is timed (`lock.xmem_physical`,
@@ -825,23 +834,34 @@ fn step(step: Step, size: usize) -> Option<gdk_gpu::diag_time::Scope> {
 /// event trace on, the hold is a window (`gdk_gpu::diag_trace::
 /// window_open`): the steps under it are written with it.
 fn physical_as(holder: Holder) -> Held {
-    use gdk_gpu::diag_time::{Slot, now, since};
+    use gdk_gpu::diag_time::{Slot, add_ticks, now};
     let asked = now();
-    let guard = gdk_gpu::diag_time::lock_as(&PHYSICAL, Slot::LockXmemPhysical, holder as u8);
-    let start = now();
-    let window = start != 0 && gdk_gpu::diag_trace::window_open();
-    let mut outer = None;
-    let mut probe = None;
-    let mut before = 0;
-    if start != 0 {
-        if holder == Holder::Ds {
-            since(Slot::DsWorkerPagesLockWait, asked);
-        }
+    let on = asked != 0;
+    // mac: the hold's setup (holder, held bits, probes) before the
+    // lock is taken, so none of it is held under PHYSICAL or counted in the hold.
+    let (mut outer, mut probe, mut before, mut pending) = (None, None, 0, None);
+    if on {
+        pending = gdk_gpu::diag_step::begin_pending();
         outer = Some(HOLDER.with(|h| h.replace(Some(holder))));
         before = gdk_gpu::diag_time::mark_held(gdk_gpu::diag_time::locks::PHYSICAL);
         probe = Some(gdk_gpu::diag_gap::hold_probe());
     }
-    Held { guard: Some(guard), start, holder, outer, before, probe, window }
+    let guard = gdk_gpu::diag_time::lock_as(&PHYSICAL, Slot::LockXmemPhysical, holder as u8);
+    let mut start = 0;
+    let slow = pending.and_then(|p| {
+        p.started(|| {
+            start = now();
+            start
+        })
+    });
+    if on && start == 0 {
+        start = now();
+    }
+    if on && holder == Holder::Ds {
+        add_ticks(Slot::DsWorkerPagesLockWait, start.saturating_sub(asked));
+    }
+    let window = start != 0 && gdk_gpu::diag_trace::window_open();
+    Held { guard: Some(guard), start, holder, outer, before, probe, window, slow }
 }
 
 /// `PHYSICAL`, held (see [`physical_as`]).
@@ -856,6 +876,8 @@ struct Held {
     probe: Option<gdk_gpu::diag_gap::HoldProbe>,
     /// The event trace's window is open (closed when let go).
     window: bool,
+    /// mac: the slow-step probe (`MACBOX_DIAG_STEPS`).
+    slow: Option<gdk_gpu::diag_step::Probe>,
 }
 
 impl std::ops::Deref for Held {
@@ -889,6 +911,7 @@ impl Drop for Held {
             Holder::Ds => Slot::HoldXmemPhysicalDs,
             Holder::Other => Slot::HoldXmemPhysicalOther,
         };
+        gdk_gpu::diag_step::end(self.slow.take(), gdk_gpu::diag_step::Kind::Hold, site, end);
         add_ticks(Slot::HoldXmemPhysical, held);
         add_ticks(site, held);
         if let Some(outer) = self.outer {
@@ -1276,12 +1299,58 @@ fn aliased_many(aliased: &[(usize, Vec<usize>)]) {
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
-pub extern "system" fn XMemMapPhysicalPages(
-    address: *mut c_void,
-    n: usize,
-    pages: *const usize,
-) -> *mut c_void {
-    let _t = gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::XmemMap, n.saturating_mul(PAGE) as u64);
+///
+/// mac: the entry reads the title's return address (`[rsp]` into
+/// the fourth argument register, then on to [`map_physical_pages_from`]),
+/// for the call-site counts (`gdk_gpu::diag_maps`). Nothing else changes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub extern "system" fn XMemMapPhysicalPages(_address: *mut c_void, _n: usize, _pages: *const usize) -> *mut c_void {
+    core::arch::naked_asm!("mov r9, qword ptr [rsp]", "jmp {}", sym map_physical_pages_from);
+}
+
+/// See the Windows x86-64 form; here without the return address.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub extern "system" fn XMemMapPhysicalPages(address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
+    map_physical_pages_from(address, n, pages, 0)
+}
+
+/// [`XMemMapPhysicalPages`] with the caller's return address `ret`.
+extern "system" fn map_physical_pages_from(address: *mut c_void, n: usize, pages: *const usize, ret: usize) -> *mut c_void {
+    map_pages(address, n, pages, gdk_gpu::diag_maps::site_of(ret as u64))
+}
+
+/// mac: an `xmem.map` call's scope, ended with its call site
+/// and what it did (`gdk_gpu::diag_maps`; timers off: nothing).
+struct MapCall {
+    scope: Option<gdk_gpu::diag_time::Scope>,
+    site: u8,
+    kind: gdk_gpu::diag_maps::MapKind,
+    pages: u64,
+}
+
+impl Drop for MapCall {
+    fn drop(&mut self) {
+        if let Some((start, end)) = self.scope.take().and_then(|s| s.finish()) {
+            gdk_gpu::diag_maps::map_call(self.site, self.kind, self.pages, end.saturating_sub(start).max(1));
+        }
+    }
+}
+
+thread_local! {
+    /// mac: the views the last [`unmap`] on this thread removed.
+    static UNMAP_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`XMemMapPhysicalPages`] from call site `site` (`gdk_gpu::diag_maps`).
+fn map_pages(address: *mut c_void, n: usize, pages: *const usize, site: u8) -> *mut c_void {
+    use gdk_gpu::diag_maps::MapKind;
+    let mut call = MapCall {
+        scope: Some(gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::XmemMap, n.saturating_mul(PAGE) as u64)),
+        site,
+        kind: MapKind::Fail,
+        pages: n as u64,
+    };
     let base = address as usize;
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
@@ -1299,6 +1368,7 @@ pub extern "system" fn XMemMapPhysicalPages(
                 if counting {
                     gdk_gpu::physical_pages_changed([0, 0, 0, n]);
                 }
+                call.kind = MapKind::Same;
                 return address;
             }
             // Wait outside the `PHYSICAL` lock if any target slice was recently
@@ -1346,10 +1416,12 @@ pub extern "system" fn XMemMapPhysicalPages(
         let _t = step(Step::Unmap, n * PAGE);
         unmap(&mut physical, base, n * PAGE, !direct_overwrite, !direct_overwrite);
     }
+    let replaced = UNMAP_HITS.with(|h| h.get()) != 0;
     if pages.is_null() {
         if let Some(tally) = tally {
             gdk_gpu::physical_pages_changed(tally);
         }
+        call.kind = MapKind::Null;
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
@@ -1411,19 +1483,39 @@ pub extern "system" fn XMemMapPhysicalPages(
     if let Some(tally) = tally {
         gdk_gpu::physical_pages_changed(tally);
     }
+    call.kind = if replaced { MapKind::Replace } else { MapKind::Fresh };
     address
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (a console title passes 0 for addresses to clear).
-pub extern "system" fn XMemMapPhysicalPagesScatter(
-    addresses: *const *mut c_void,
-    n: usize,
-    pages: *const usize,
-) -> BOOL {
+///
+/// mac: the entry reads the title's return address, as
+/// [`XMemMapPhysicalPages`]'s does.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(naked)]
+pub extern "system" fn XMemMapPhysicalPagesScatter(_addresses: *const *mut c_void, _n: usize, _pages: *const usize) -> BOOL {
+    core::arch::naked_asm!("mov r9, qword ptr [rsp]", "jmp {}", sym map_scatter_from);
+}
+
+/// See the Windows x86-64 form; here without the return address.
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+pub extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
+    map_scatter_from(addresses, n, pages, 0)
+}
+
+/// [`XMemMapPhysicalPagesScatter`] with the caller's return address `ret`:
+/// its entries are counted under its call site, and the call as a whole
+/// (`xmem.scatter`, entries, unmaps among them, runs of consecutive
+/// addresses; `gdk_gpu::diag_maps`).
+extern "system" fn map_scatter_from(addresses: *const *mut c_void, n: usize, pages: *const usize, ret: usize) -> BOOL {
     if addresses.is_null() {
         return 0;
     }
+    let site = gdk_gpu::diag_maps::site_of(ret as u64);
+    let _scatter = gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::XmemScatter, n as u64);
+    let counting = gdk_gpu::diag_time::on();
+    let (mut null, mut runs, mut prev) = (0u64, 0u64, usize::MAX);
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1436,9 +1528,20 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        if counting {
+            null += u64::from(page.is_null());
+            runs += u64::from(prev.wrapping_add(PAGE) != address as usize);
+            prev = address as usize;
+        }
+        if map_pages(address, 1, page, site).is_null() {
+            if counting {
+                gdk_gpu::diag_maps::scatter_call(i as u64 + 1, null, runs);
+            }
             return 0;
         }
+    }
+    if counting {
+        gdk_gpu::diag_maps::scatter_call(n as u64, null, runs);
     }
     1
 }
@@ -1451,6 +1554,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _t = gdk_gpu::diag_time::scope_with(gdk_gpu::diag_time::Slot::XmemMapAlias, len);
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    // mac: the call counted (`alias=`), unless it had nothing to do.
+    if gdk_gpu::diag_time::on() && from == 0 {
+        gdk_gpu::diag_maps::alias_call(len.div_ceil(PAGE) as u64, true, false);
+    }
     // mac: stage 2's counts (`MACBOX_ALIAS_PHYSICAL` set), else nothing.
     let counting = gdk_gpu::physical_counts();
     let mut physical = loop {
@@ -1462,6 +1569,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         {
             if counting {
                 gdk_gpu::physical_pages_changed([0, 0, 0, len.div_ceil(PAGE)]);
+            }
+            if gdk_gpu::diag_time::on() {
+                gdk_gpu::diag_maps::alias_call(len.div_ceil(PAGE) as u64, false, true);
             }
             return true;
         }
@@ -1484,6 +1594,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
         break physical;
     };
+    if from != 0 && gdk_gpu::diag_time::on() {
+        gdk_gpu::diag_maps::alias_call(len.div_ceil(PAGE) as u64, false, false);
+    }
     // mac: what the call changes, read before it does (added once it has).
     let tally = counting.then(|| {
         let n = len.div_ceil(PAGE);
@@ -1720,19 +1833,22 @@ fn map_with_batch(
     // Register Metal wraps before `title_memory_remapped` notifies write-watch
     // trackers, so concurrent texture refreshes never treat newly mapped pages
     // as detached/unwrapped zeros.
-    if let Some(metal) = &slice.section.metal {
-        let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
-        gdk_gpu::physical_mapped_metal(
-            base,
-            len,
-            handle,
-            offset,
-            gpu,
-            Arc::as_ptr(&slice.section) as usize,
-            slice.index,
-        );
-    } else {
-        gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+    {
+        let _t = step(Step::Wrap, len);
+        if let Some(metal) = &slice.section.metal {
+            let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
+            gdk_gpu::physical_mapped_metal(
+                base,
+                len,
+                handle,
+                offset,
+                gpu,
+                Arc::as_ptr(&slice.section) as usize,
+                slice.index,
+            );
+        } else {
+            gdk_gpu::physical_mapped(base, len, Arc::as_ptr(&slice.section) as usize, slice.index);
+        }
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
     if batched_aliased.is_none() {
@@ -1919,9 +2035,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
+    UNMAP_HITS.with(|h| h.set(0));
     if len == 0 {
         return 0;
     }
+    // mac: the whole unmap and its parts (`xmem.unmap.*`).
+    use gdk_gpu::diag_time::{Slot, phase as scope};
+    let _whole = scope(Slot::XmemUnmap);
     let mut max_wait_serial = 0u64;
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
@@ -1946,7 +2066,14 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             views.push((at, size, slice));
         }
     }
-    let batch_wait_serial = gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges);
+    UNMAP_HITS.with(|h| h.set(views.len()));
+    if gdk_gpu::diag_time::on() {
+        gdk_gpu::diag_maps::views_unmapped(views.len() as u64);
+    }
+    let batch_wait_serial = {
+        let _t = scope(Slot::XmemUnmapUnwrap);
+        gdk_gpu::metal_memory_unmapping_physical_batch(&metal_ranges)
+    };
     if let Some(serial) = batch_wait_serial {
         max_wait_serial = max_wait_serial.max(serial);
     }
@@ -1958,6 +2085,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             let lo = at.max(base);
             let hi = (at + size).min(end);
             let wait_serial = batch_wait_serial;
+            let until = scope(Slot::XmemUnmapUntil);
             gdk_gpu::physical_unmapped(at);
             let (counting, mut twice) = (gdk_gpu::physical_counts(), [0; 2]);
             for page in (lo..hi).step_by(PAGE) {
@@ -1985,7 +2113,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
             if counting {
                 gdk_gpu::physical_shown_changed(twice);
             }
+            drop(until);
             if detach {
+                let _t = scope(Slot::XmemUnmapDetach);
                 // Detach back to PROT_RW anon pages BEFORE `title_memory_remapped` so
                 // Wine's page-protection table stays in sync with XNU.
                 // SAFETY: `[lo, hi)` is inside a direct Metal reservation owned by the title.
@@ -1998,6 +2128,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
                 }
             }
             // Untouched remnants stay mapped in hardware; restore their metadata only.
+            let _rewrap = (at < lo || hi < at + size).then(|| scope(Slot::XmemUnmapRewrap));
             if at < lo {
                 let left_len = lo - at;
                 let (handle, offset, gpu) = metal.slice(slice.index * PAGE);
@@ -2041,9 +2172,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         let wait_serial = if slice.section.metal.is_some() {
             batch_wait_serial
         } else {
+            let _t = scope(Slot::XmemUnmapUnwrap);
             gdk_gpu::metal_memory_unmapping(at, size);
             None
         };
+        let until = scope(Slot::XmemUnmapUntil);
         if let Some(serial) = wait_serial {
             max_wait_serial = max_wait_serial.max(serial);
         }
@@ -2082,7 +2215,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         if counting {
             gdk_gpu::physical_shown_changed(twice);
         }
-        gdk_gpu::title_memory_remapped(at, size);
+        drop(until);
+        {
+            let _t = scope(Slot::XmemUnmapRemapped);
+            gdk_gpu::title_memory_remapped(at, size);
+        }
+        let _wine = scope(Slot::XmemUnmapWine);
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
@@ -2102,6 +2240,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize, detach: bool, notify_
         }
     }
     for (lo, hi) in direct_remapped {
+        let _t = scope(Slot::XmemUnmapRemapped);
         gdk_gpu::title_memory_remapped(lo, hi - lo);
     }
     max_wait_serial

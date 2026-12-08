@@ -136,6 +136,41 @@ pub(crate) struct MetalTexture {
     /// Set once removed from `TEXTURES` (evicted, forgotten, or replaced by a
     /// remade texture) so cached descriptor entries never hand out stale handles.
     evicted: AtomicBool,
+    /// mac: the views noted on it, for the upload records; made at
+    /// the first view-mip event or record with `MACBOX_DIAG_UPLOAD_PROBES`
+    /// and the log on (else never made: 16 bytes per texture).
+    diag: OnceLock<Box<Mutex<ViewDiag>>>,
+}
+
+/// mac: what the view-mip events noted on one texture
+/// (`crate::diag_uploads`; probes and the log on only).
+#[derive(Default)]
+struct ViewDiag {
+    n: u32,
+    md: Option<(u8, u8)>,
+    lod: Option<(f32, f32)>,
+    /// The event that last lowered `min_viewed_mip`: via, frame, words 4, 5, 7.
+    set: Option<(u8, u64, Option<[u32; 3]>)>,
+    /// The latest described view's most-detailed mip and its frame.
+    srv: Option<(u8, u64)>,
+    last: u8,
+    mds: u16,
+    /// The frame of its first upload record.
+    first_frame: Option<u64>,
+}
+
+/// mac: one view-mip event's view, for [`note_viewed_mip_from`].
+pub(crate) struct ViewNote {
+    /// The D3D12 view dimension (0: no description; 255: a copy source).
+    pub(crate) dim: u8,
+    pub(crate) md: u32,
+    pub(crate) mips: u32,
+    /// ResourceMinLODClamp as the title wrote it.
+    pub(crate) lod: Option<f32>,
+    /// Description words 4, 5, 7 as the title wrote them.
+    pub(crate) words: Option<[u32; 3]>,
+    /// `crate::diag_uploads::via` source | kind.
+    pub(crate) via: u8,
 }
 
 #[derive(Default)]
@@ -484,6 +519,23 @@ static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
     HAS_UNTRIED.load(Ordering::Acquire)
+}
+
+/// mac: [`note_viewed_mip`], and with `MACBOX_DIAG_UPLOAD_PROBES`
+/// and the upload log on, its view-mip event (`V` line) and the texture's
+/// view summary for its `U` lines; `note` describes the view (called only
+/// then). Off: one relaxed load more than [`note_viewed_mip`]. Nothing
+/// here changes what is noted.
+pub(crate) fn note_viewed_mip_from(t: &Arc<MetalTexture>, level: u32, note: impl FnOnce() -> ViewNote) {
+    if !crate::diag_ds::probes_on() || t.target || t.gpu_written.load(Ordering::Relaxed) || !crate::diag_uploads::on() {
+        note_viewed_mip(t, level);
+        return;
+    }
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ProbeViewMip);
+    let before = t.min_viewed_mip.load(Ordering::Acquire);
+    note_viewed_mip(t, level);
+    let after = t.min_viewed_mip.load(Ordering::Acquire);
+    t.probe_view(&note(), before, after);
 }
 
 /// Records that an SRV (or copy/default view, `level = 0`) views mip `level`
@@ -1334,7 +1386,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             UP_DETACH_N.fetch_add(to_detach.len() as u64, Ordering::Relaxed);
         }
         let t_det = timed.then(std::time::Instant::now);
-        let _t = dt::scope(Slot::QExecuteUploadDetach);
+        let _t = dt::probed(Slot::QExecuteUploadDetach);
         let trackers: Vec<crate::watch::Tracked> = to_detach.iter().filter_map(|t| t.take_tracked()).collect();
         crate::watch::Tracked::drop_many(trackers);
         if let Some(t0) = t_det {
@@ -1704,6 +1756,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64) -> Option<MetalTexture> {
         tried: AtomicBool::new(false),
         min_viewed_mip: AtomicU8::new(u8::MAX),
         needs_mip_upload: AtomicBool::new(false),
+        diag: OnceLock::new(),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
         uploading: AtomicBool::new(false),
@@ -2195,6 +2248,7 @@ impl MetalTexture {
                         tried: AtomicBool::new(true),
                         min_viewed_mip: AtomicU8::new(0),
                         needs_mip_upload: AtomicBool::new(false),
+                        diag: OnceLock::new(),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
                         uploading: AtomicBool::new(false),
@@ -2351,6 +2405,13 @@ impl MetalTexture {
         if prev != 0 {
             self.needs_mip_upload.store(true, Ordering::Release);
         }
+        // mac: the copy source's view-mip event (probes and the
+        // upload log only; else one relaxed load).
+        if crate::diag_ds::probes_on() && !self.target && !self.gpu_written.load(Ordering::Relaxed) && crate::diag_uploads::on() {
+            let _t = crate::diag_time::scope(crate::diag_time::Slot::ProbeViewMip);
+            let note = ViewNote { dim: 255, md: 0, mips: self.mips, lod: None, words: None, via: crate::diag_uploads::via::COPY };
+            self.probe_view(&note, prev, 0);
+        }
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, true)?;
         let mut cmds = Vec::new();
         let mut batch = StagingBatch::default();
@@ -2359,6 +2420,73 @@ impl MetalTexture {
             stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
         }
         batch.finish()
+    }
+
+    /// mac: the texture's view summary (made on first use).
+    fn view_diag(&self) -> std::sync::MutexGuard<'_, ViewDiag> {
+        self.diag.get_or_init(|| Box::new(Mutex::new(ViewDiag::default()))).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// mac: notes view-mip event `n` (`min_viewed_mip` went from
+    /// `before` to `after`) on the summary and queues its `V` line.
+    fn probe_view(&self, n: &ViewNote, before: u8, after: u8) {
+        use crate::diag_uploads::via;
+        let frame = crate::diag_ds::present_frame();
+        let md = n.md.min(255) as u8;
+        let up = {
+            let mut d = self.view_diag();
+            d.n = d.n.saturating_add(1);
+            d.md = Some(d.md.map_or((md, md), |(a, b)| (a.min(md), b.max(md))));
+            d.mds |= 1 << md.min(15);
+            if let Some(l) = n.lod {
+                d.lod = Some(d.lod.map_or((l, l), |(a, b)| (a.min(l), b.max(l))));
+            }
+            if after != before {
+                d.set = Some((n.via, frame, n.words));
+            }
+            if n.words.is_some() && n.via & 0xf0 != via::UAV {
+                d.srv = Some((md, frame));
+            }
+            d.last = n.via;
+            match d.first_frame {
+                Some(f) => frame.saturating_sub(f) + 2,
+                None if self.tried.load(Ordering::Relaxed) => 1,
+                None => 0,
+            }
+        };
+        crate::diag_uploads::view_event(&crate::diag_uploads::ViewEvent {
+            memory: self.memory as u64,
+            dim: n.dim,
+            md,
+            mips: n.mips.min(255) as u8,
+            lod: n.lod,
+            words: n.words,
+            via: n.via,
+            before,
+            after,
+            up,
+        });
+    }
+
+    /// mac: the view summary an upload record carries (`mv`: the
+    /// `min_viewed_mip` the pass read); a first upload's frame is kept.
+    fn view_summary(&self, mv: u8, first: bool) -> crate::diag_uploads::Views {
+        let frame = crate::diag_ds::present_frame();
+        let mut d = self.view_diag();
+        if first && d.first_frame.is_none() {
+            d.first_frame = Some(frame);
+        }
+        crate::diag_uploads::Views {
+            mv,
+            n: d.n,
+            md: d.md,
+            lod: d.lod,
+            set: d.set.map(|(v, f, w)| (v, frame.saturating_sub(f), w)),
+            srv: d.srv.map(|(m, f)| (m, frame.saturating_sub(f))),
+            last: d.last,
+            slots: self.live_slots.load(Ordering::Relaxed).min(u32::MAX as usize) as u32,
+            mds: d.mds,
+        }
     }
 
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
@@ -2477,13 +2605,15 @@ impl MetalTexture {
             let p = first_page + pi;
             ((p * page).max(memory) - memory, ((p + 1) * page).min(memory + len) - memory)
         };
-        let min_mip = {
-            let v = self.min_viewed_mip.load(Ordering::Acquire);
-            if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
-        };
+        // mac: `mv` is also the upload record's `mv=`.
+        let mv = self.min_viewed_mip.load(Ordering::Acquire);
+        let min_mip = if mv == u8::MAX || u32::from(mv) >= mips { 0 } else { u32::from(mv) };
         // mac: `MACBOX_DIAG_UPLOAD_PROBES` (one relaxed load per texture; all
         // of `seen=` and `again=`'s bytes below is behind it).
         let probes = crate::diag_ds::probes_on();
+        // mac: `MACBOX_DIAG_UPLOAD_HASH` for a first upload's `H`
+        // lines (behind the probes: no load at all with them off).
+        let hashing = probes && !tried && crate::diag_uploads::hash_on();
         // The bytes a subresource of `mip` uploads (its detiled size).
         let sub_bytes_of = |mip: u32| {
             let info = &layout.mips[mip as usize];
@@ -2597,6 +2727,11 @@ impl MetalTexture {
         // forgotten texture's / another (`again=`'s `same` / `diff`).
         let mut seen_keys: Vec<(u64, u64)> = Vec::new();
         let mut again_cmp = [[0u64; 2]; 2];
+        // mac, with the probes only: the upload record's per-mip
+        // masks (zero / unmapped skips) and, with the hash switch, the `H`
+        // hashes.
+        let mut mips_seen = probes.then(crate::diag_uploads::Mips::default);
+        let mut sub_hashes: Vec<crate::diag_uploads::SubHash> = Vec::new();
         let seen_key = |hash: u64, bytes: u64, size: [u32; 3]| {
             let d = &layout.desc;
             crate::diag_ds::seen_key(hash, bytes, size, d.element_bytes, d.swizzle.0, self.console_format)
@@ -2660,6 +2795,8 @@ impl MetalTexture {
                         }
                     });
                 }
+                // mac: the long-frame line's `verify=` (plain counter adds).
+                crate::diag_step::verify_done((pre_dirty_pis.len() * page) as u64, changed_pages.is_empty());
                 if fast_verify && changed_pages.is_empty() && !need_unhashed {
                     // Every viewed subresource already has its initial hash. A full
                     // page check found no change, so the upload plan would be empty.
@@ -2694,6 +2831,9 @@ impl MetalTexture {
                     if unmapped_all {
                         if probes {
                             UP_SEEN[SEEN_ZERO].fetch_add(sub_bytes_of(mip), Ordering::Relaxed);
+                            if let Some(m) = mips_seen.as_mut() {
+                                m.unmapped(mip);
+                            }
                         }
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
@@ -2716,6 +2856,9 @@ impl MetalTexture {
                     continue;
                 }
                 if st.hashes[sub] == 1 && unmapped_all {
+                    if let Some(m) = mips_seen.as_mut() {
+                        m.unmapped(mip);
+                    }
                     continue;
                 }
                 let depth = layout.subresource_depth(mip);
@@ -2889,6 +3032,9 @@ impl MetalTexture {
                         // Fresh Metal private textures already contain zeros.
                         if probes {
                             UP_SEEN[SEEN_ZERO].fetch_add(sub_bytes as u64, Ordering::Relaxed);
+                            if let Some(m) = mips_seen.as_mut() {
+                                m.zero(mip);
+                            }
                         }
                         st.hashes[sub] = 1;
                         continue;
@@ -2925,6 +3071,13 @@ impl MetalTexture {
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
                     failed_subs.push(sub);
                     continue;
+                }
+                // mac, `MACBOX_DIAG_UPLOAD_HASH` only (a first
+                // upload: `hash` is the tiled bytes' own, never 2 here): the
+                // detiled bytes' hash for the `H` line, in its own slot.
+                if hashing && sub_hashes.len() < crate::diag_uploads::MAX_HASHES {
+                    let _t = crate::diag_time::scope(crate::diag_time::Slot::QExecuteUploadProbeHash);
+                    sub_hashes.push(crate::diag_uploads::SubHash { slice, mip, linear: hash_bytes(linear), tiled: hash });
                 }
                 // mac, with the probes only: the subresource's content for
                 // `seen=`, by the hash the pass has (a re-upload confirmed by
@@ -3007,6 +3160,45 @@ impl MetalTexture {
             }
             if uploaded_any {
                 note_uploaded(tried, &cmds[cmds_before..], &cause_bytes);
+                // mac: one record per uploaded texture
+                // (`MACBOX_DIAG_UPLOAD_LOG`, with the probes only).
+                if probes && crate::diag_uploads::on() {
+                    let keys = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&memory)).map_or(0, |v| v.len());
+                    // mac: the views' summary, the bytes per mip, of
+                    // them the ones finer than the latest described view's
+                    // mip, its layout boundary, and for a re-upload of
+                    // watched memory the changed pages on each side of it.
+                    let views = self.view_summary(mv, !tried);
+                    let mut mips_seen = mips_seen.unwrap_or_default();
+                    for c in &cmds[cmds_before..] {
+                        mips_seen.uploaded(c.mip, c.image * u64::from(c.size[2].max(1)));
+                    }
+                    let srv = views.srv.map(|(m, _)| u32::from(m));
+                    let from = srv.map(|m| layout.bytes_from(m));
+                    let chg = (tried && is_tracked).then(|| {
+                        let inside = changed_pages.iter().filter(|&&(_, _, hi, _)| from.is_some_and(|f| hi as u64 <= f)).count();
+                        (inside as u32, (changed_pages.len() - inside) as u32)
+                    });
+                    crate::diag_uploads::record(&crate::diag_uploads::Upload {
+                        memory: memory as u64,
+                        layout_size: layout.size,
+                        bytes: cmds[cmds_before..].iter().map(|c| c.image * u64::from(c.size[2].max(1))).sum(),
+                        min_mip,
+                        mips,
+                        slices,
+                        width: self.width,
+                        height: self.height,
+                        format: self.console_format,
+                        first: !tried,
+                        keys: keys as u32,
+                        views,
+                        below: srv.map(|m| cmds[cmds_before..].iter().filter(|c| c.mip < m).map(|c| c.image * u64::from(c.size[2].max(1))).sum()),
+                        from,
+                        chg,
+                        mips_seen,
+                        hashes: &sub_hashes,
+                    });
+                }
             }
             // mac, with the probes only: `seen=` (the set's mutex once per
             // texture with uploads) and, at a first upload, `again=`'s bytes

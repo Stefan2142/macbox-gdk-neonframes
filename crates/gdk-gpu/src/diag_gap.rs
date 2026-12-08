@@ -332,6 +332,51 @@ pub fn exceptions_taken() -> u32 {
     LOCAL.try_with(|l| l.exc_all.get()).unwrap_or(0)
 }
 
+/// mac: for `crate::diag_step`'s probes: this thread's processor time (ns)
+/// as [`hold_probe`] reads it (a reading at most ~1 ms old, else a fresh
+/// one), how old it was (ticks), the exceptions taken so far, and the
+/// ticks spent in our exception handler so far (`None` with the gap
+/// tracker off: the handler is timed only then).
+pub(crate) fn probe_reading(now: u64) -> (Option<u64>, u64, u32, Option<u64>) {
+    let gaps = crate::diag_time::gaps_running();
+    LOCAL
+        .try_with(|l| {
+            let exc = l.exc_all.get();
+            let exc_ticks = gaps.then(|| l.exc_ticks.get());
+            let at = l.cpu_at.get();
+            if at != 0 && now.saturating_sub(at) < crate::diag_time::ms_ticks() {
+                return (Some(l.cpu_ns.get()), now.saturating_sub(at), exc, exc_ticks);
+            }
+            let cpu = cpu_now();
+            if let Some(c) = cpu {
+                l.cpu_ns.set(c);
+                l.cpu_at.set(now);
+            }
+            (cpu, 0, exc, exc_ticks)
+        })
+        .unwrap_or((None, 0, 0, None))
+}
+
+/// mac: this thread's processor time (ns) now (one bridge call), its
+/// exceptions and handler ticks so far, for the end of a slow step.
+pub(crate) fn probe_now() -> (Option<u64>, u32, Option<u64>) {
+    let gaps = crate::diag_time::gaps_running();
+    let cpu = cpu_now();
+    LOCAL
+        .try_with(|l| (cpu, l.exc_all.get(), gaps.then(|| l.exc_ticks.get())))
+        .unwrap_or((cpu, 0, None))
+}
+
+/// mac: this thread's id (read once per thread).
+pub(crate) fn this_tid() -> u32 {
+    LOCAL.try_with(tid).unwrap_or(0)
+}
+
+/// mac: a thread's name for the report lines (asks Wine: not on a hot path).
+pub(crate) fn name_of(id: u32) -> String {
+    thread_name(id)
+}
+
 /// One `tracing::warn` line for a lock hold of `min_ms` or more (at most
 /// one per lock every 250 ms), called just after the lock was let go:
 /// `lock`, `site`, the holder (id, name), the hold, the processor time the
