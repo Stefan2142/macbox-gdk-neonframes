@@ -23,7 +23,9 @@
 
 #[cfg(windows)]
 mod crash;
+pub mod detour;
 pub mod masked;
+pub mod title_hooks;
 pub mod wide;
 #[cfg(windows)]
 mod patch;

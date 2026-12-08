@@ -1,0 +1,8 @@
+# Title hooks for MACBOX_TITLE_HOOKS_SPEC (crates/gdk-loader/src/title_hooks.rs).
+# Made-up values: no real title build has this code at these addresses, so
+# with a real title every hook here is refused (its bytes are not there).
+# Format: docs/title-build-data.md.
+#
+# hook <name> entry|call <rva> <bytes hex> [every=F/P] [when=<field>] <field>=<expr>[/fmt] ...
+hook alpha entry 5E6F70 415455534883ec20 every=9/500 flag=rcx&0x7f ret=q[rsp]/rva
+hook beta call 6A7B81 e800000000 a1=rdx a2=r8 a3=r9

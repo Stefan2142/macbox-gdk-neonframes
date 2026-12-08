@@ -160,6 +160,19 @@ pub fn run(
             gdk_loader::wide::patch(image.base() as u64, std::path::Path::new(&list));
         println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
     }
+    // mac: log-only observation hooks into the title's code from a spec file
+    // (`MACBOX_TITLE_HOOKS=<log>`, `MACBOX_TITLE_HOOKS_SPEC=<spec>`,
+    // gdk_loader::title_hooks). Off by default: the image is not touched.
+    // Here, after every other code patch and before any title code runs
+    // (`spawn_main` below), so no thread can be inside a patched prologue.
+    #[cfg(windows)]
+    if let Some(line) = gdk_loader::title_hooks::install_from_env(
+        image.base() as u64,
+        u64::from(image.info().size_of_image),
+        gdk_gpu::diag_ds::present_frame,
+    ) {
+        println!("title hooks    {line}");
+    }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
