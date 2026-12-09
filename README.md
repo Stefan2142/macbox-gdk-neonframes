@@ -26,10 +26,12 @@ backend.
 
   See [section 6](#6-the-base-that-is-played).
 - **Additions.** Deferred residency updates, an in-memory cache of decoded DirectStorage data, two texture-upload
-  rules, per-frame caps on memory release, and a set of diagnostics.
+  rules, per-frame caps on memory release, the interior-lighting fix of upstream PR #53 behind a switch, and a set
+  of diagnostics.
   - Every addition of this fork sits behind its own switch and is **off by default in the code**.
   - `play.sh` turns on the set that was played.
-  - The threshold change in the base is always on; it has no switch.
+  - Two small changes have no switch and are always on: the threshold change in the base, and page-table entries
+    written in one 8-byte store (8.7).
 - **How the fixes were found.** Most of them exist because the instrumentation built for this work
   ([section 7](#7-the-instrumentation-how-the-problems-were-found)) showed where the time and the memory went.
 - **Licence.** GPL-3.0-or-later, the same as upstream (see `LICENSE` and `docs/provenance.md`).
@@ -39,7 +41,9 @@ backend.
   - The complete list of this fork's switches: [`docs/neonframes-switches.md`](docs/neonframes-switches.md).
 - **Compared with upstream and with another fork:** the same frame rate, about **3× fewer long frames per
   minute** than either, and a shorter worst frame in every run
-  ([section 2](#2-comparison-with-upstream-and-with-another-fork)).
+  ([section 2](#2-comparison-with-upstream-and-with-another-fork)). Those runs were made without the interior-lighting
+  fix (8.7), which `play.sh` now turns on: it adds about 7 ms of GPU time a frame, which costs about 2 fps where the
+  GPU is the limit and none in fast driving.
 - **Scope.** A personal experiment. It was tested on **one machine** ([section 3](#3-test-machine-and-software)),
   with one title, by one player. Nothing here has been checked on another Mac.
 
@@ -132,6 +136,9 @@ compared with the session it shared:
   such window to the end of the last. The one long frame on entering the world (330–380 ms on upstream and on this
   fork, 628 ms on the other fork) falls before that and is in no row. Both lines are upstream's. Memory comes from
   the same outside 1 Hz poller for every build. "Typical run" is the middle one of a build's runs by worst frame.
+- **Without the interior-lighting fix:** all eight runs were made without it. With it on, as `play.sh` now sets it,
+  GPU time is about 7 ms higher; fps is about 2 lower where the GPU is the limit, and did not change in fast driving
+  (8.7). The hitch rows were not measured with it.
 - **Which code:** this fork's runs used the working tree this repository was made from. It differs from the
   published tree only in comments, one renamed log field, a few lint fixes and the call-site table that is now
   read from a file ([section 13](#13-what-is-not-in-this-repository)). The published tree itself was built and
@@ -279,6 +286,7 @@ Everything `play.sh` exports.
 | `MACBOX_TEXTURE_BACK` | `1` | off | Copies four kinds of shader-written textures back into title memory |
 | `MACBOX_HOT_OPEN` | `4` | `4` on Metal | Pages the title rewrites every time are copied instead of guarded |
 | `MACBOX_METAL_STATS` | `1` | off | Profiler level 1: counters and the `metal frame summary` / `metal long frame` lines. Also enables this fork's timers |
+| `MACBOX_BVH_MISS`, `MACBOX_BVH_BUILDER` | cleared (never taken from your shell) | off; `1` from `run.sh` | The ray-tracing switches stay at upstream's defaults: `MACBOX_BVH_MISS=1` would make every ray miss, `MACBOX_BVH_BUILDER=0` would leave the structure unbuilt |
 
 **PR #92's switches, held off**
 
@@ -291,6 +299,7 @@ Everything `play.sh` exports.
 
 | Switch | Played | What it does |
 |---|---|---|
+| `MACBOX_BVH_ADDRESS` | `1` | 8.7 interior lighting (upstream PR #53): GPU +7 ms a frame; about 2 fps less where the GPU is the limit, none in fast driving. `MACBOX_BVH_ADDRESS=0 ./play.sh` turns it off |
 | `MACBOX_METAL_RES_DEFER` | `1` | 8.2 deferred residency updates |
 | `MACBOX_METAL_RES_EAGER`, `_PREWARM_HEAP`, `_EAGER_MAIN` | `0` | other residency variants, off |
 | `MACBOX_DSTORAGE_MEMCACHE`, `_ZLIB` | `1`, `1` | 8.3 decode cache, BCPack and zlib-only data |
@@ -332,6 +341,9 @@ Everything `play.sh` exports.
 | descriptor-heap sync | the parallel-scan threshold lowered from 32,768 to 8,192 slots | taken from another fork of upstream | always on, no switch |
 
 All three PRs and the issue were still open upstream on 2026-12-09.
+
+Upstream PR #53 by Jay Jay Bos (JayyBG), still open too, is carried as well, but behind this fork's switch; see
+8.7.
 
 ## 7. The instrumentation: how the problems were found
 
@@ -417,6 +429,7 @@ set it to `0` in `play.sh`. Each subsection says which build it was measured on.
 
 | Area | Additions |
 |---|---|
+| Ray-traced lighting | 8.7 interior lighting (upstream PR #53) |
 | Residency updates | 8.2 deferred residency updates |
 | Streaming / decoding of data | 8.3 DirectStorage decode cache |
 | Texture upload policy | 8.4 mip follow, 8.5 unnamed-texture rule |
@@ -428,6 +441,7 @@ means no effect in that column was looked for.
 
 | Addition (switches) | Fast driving | Aiming / zooming | General smoothness | Memory |
 |---|---|---|---|---|
+| 8.7 Interior lighting (`MACBOX_BVH_ADDRESS`): **interiors are lit as they should be**, by the player's account (one run) | one pair on the same stretch, same car and speed: 22.5 → 22.7 fps, GPU 35.8 → 42.4 ms; the CPU side sets the pace there, so no fps lost | — | GPU +7 ms a frame everywhere; about 2 fps less where the GPU is the limit (measured standing and moving slowly) | — |
 | 8.2 Deferred residency updates (`MACBOX_METAL_RES_DEFER`) | — | — | largest residency-add wait in a long frame 55–75 → 4.6 ms. Effect on the number and size of hitches not shown | — |
 | 8.3 Decode cache (`MACBOX_DSTORAGE_MEMCACHE*`) | not measured in isolation | not measured in isolation | decode time inside long frames down: BCPack 127 → 46 ms, zlib 233 → 142 ms per long frame (not a strict pair). Long frames per minute not reduced | costs about 3 GiB (its two caps) |
 | 8.4 Mip follow (`MACBOX_TEX_FOLLOW_MIN`) | — | — | one pair over the same route (driving and aims), background-tool bursts excluded: long frames 43 → 17, time in them 7.0 → 2.4 s, worst 742 → 363 ms. Confounders in 8.4 | — |
@@ -561,6 +575,38 @@ means no effect in that column was looked for.
     an effect of the caps.
 - **Method.** `reap=` and the timer fields of long frames, and the 5 s summaries. The values were chosen by
   replaying earlier recorded runs offline through the same code.
+
+### 8.7 Interior lighting (upstream PR #53)
+
+- **Problem.** Interiors were too dark: little light came in from outside, and characters were not lit properly.
+  The title's ray-traced lighting reads the scene structure's address from a descriptor, and this layer gave it
+  address 0. Every ray missed, so light that only traced rays carry (bounce light indoors) stayed black.
+- **The fix.** Upstream PR #53 by Jay Jay Bos (JayyBG): a structure view gives shaders its real address, and the
+  memory holding it is named in the page table. It is carried as its own commit with its original author.
+- **This fork's part.**
+  - The switch `MACBOX_BVH_ADDRESS=1`. Off in the code, on in `play.sh`; `MACBOX_BVH_ADDRESS=0 ./play.sh` turns it
+    off. No shader is translated again either way.
+  - When title memory under the structure is unmapped, it leaves the page table with it, so memory committed there
+    later is not exposed to shaders by mistake.
+  - Counters on the 5-second `metal frame summary` line: `bvh=[...]` (`docs/neonframes-switches.md`).
+  - A page-table entry is written with one 8-byte store, and the translated shaders read it with one 8-byte load.
+    This has no switch.
+- **Measured effect.** Single short runs on the play stack, the same evening:
+
+| | without the switch | with it |
+|---|---|---|
+| standing and moving slowly near the start (1.2 and 2.6 minutes in the world): fps | 25.7 | 23.5 |
+| the same: GPU time per frame, median | 34.6 ms | 42.1 ms |
+| fast driving, one pair on the same stretch with the same car at the same speed: fps | 22.5 | 22.7 |
+| the same: GPU time per frame, median | 35.8 ms | 42.4 ms |
+| the same: frame time minus GPU time, median of the 5 s windows | 8.2 ms | 0.5 ms |
+| GPU errors | 0 | 0 |
+
+  - GPU time per frame rises by about 7 ms everywhere.
+  - The frame rate drops by about 2 fps only where the GPU is the limit (measured standing and moving slowly). In fast
+    driving it did not change: the CPU side limits there, and the fix uses GPU time that was idle.
+  - The player: interiors now look right.
+  - These are single short runs; the numbers are a first reading, not settled ones.
 
 ## 9. First run and the shader / Metal pipeline cache
 
@@ -707,9 +753,21 @@ Ordered by how much they affect play.
 - The player reports it has been there since long before this fork's additions.
 - The cause is unknown, and there are no measurements yet.
 
-**8. Lighting problems inside rooms (interiors).** To be fixed; deliberately not started.
-- Interiors are quite dark: light coming in from outside is poor, and character models are not lit properly.
-- Reported by the player. Not investigated, cause unknown, no measurements.
+**8. Interior lighting.** Fixed (8.7); some open points.
+- Interiors are no longer too dark. The cause: the ray-traced lighting got address 0 for the scene structure, so
+  every ray missed.
+- The fix is upstream PR #53 by Jay Jay Bos (JayyBG). This fork adds its switch (`MACBOX_BVH_ADDRESS`, on in
+  `play.sh`), takes the structure's memory out of the page table when it is unmapped, and counts what happens.
+- It adds about 7 ms of GPU time a frame everywhere. The frame rate drops by about 2 fps only where the GPU is the
+  limit (measured standing and moving slowly); in fast driving it did not change. These are single short runs.
+- Still open:
+  - some memory that shaders read is still not readable to them: the `miss=` counter shows about 130–490 pages
+    per 5 seconds in the world. In one trial run none of those pages lay in memory known to hold the structure, so
+    what they are is not yet known;
+  - a structure root already named is remembered, and memory committed in its window after that is not named until
+    the root is forgotten (a cut, a buffer release, or 16 other roots named); this may be part of the `miss=` pages;
+  - a green tint on a character and a window at night was reported upstream on the pull request; its fixes are not
+    in this build, and it was not looked for here.
 
 **9. Getting stuck in swimming pools.** A gameplay bug: when the player's character enters a swimming pool (a pool
 specifically, not open water), the character tends to get stuck and loses health.
@@ -730,6 +788,7 @@ specifically, not open water), the character tends to get stuck and loses health
 - **Base:**
   - PR #85 and PR #92: code by gdemontalivet, opened upstream by cnocnalog;
   - PR #98: Nick Spreen (yspreen);
+  - PR #53 (interior lighting, behind this fork's switch): Jay Jay Bos (JayyBG);
   - issue #66: reported by maaalrey; the issue credits the fix to zeex64.
 - **Licence:** GPL-3.0-or-later. See `LICENSE` and [`docs/provenance.md`](docs/provenance.md), which has a dated
   entry for this fork's modifications of upstream `5558f45`.

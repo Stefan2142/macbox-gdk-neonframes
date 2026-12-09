@@ -26,6 +26,9 @@ This repository is modified from upstream macbox-gdk (`https://github.com/0xjohn
 | Metal: opt-in amortized view-cache pruning and clean texture page verification | Upstream pull request #92 by gdemontalivet, carried as its own commit with its original author. |
 | Metal: indirect mesh records of `(n, 0, 0)` run as `(n, 1, 1)` | Fix described in upstream issue #66 (reported by maaalrey; the issue credits zeex64 for the explanation and the fix). |
 | Metal: descriptor sync scans in parallel from 8,192 slots (was 32,768), always on | The threshold value was taken from another fork of upstream. |
+| Descriptors: a ray-tracing structure view's address reaches shaders | Upstream pull request #53 by Jay Jay Bos, carried as its own commit with its original author. Acts only with `MACBOX_BVH_ADDRESS=1` (next row). |
+| Metal: `MACBOX_BVH_ADDRESS` (the switch for pull request #53), structure memory leaving the page table when it is unmapped, `bvh=[...]` counters | Written for this repository. Off by default. |
+| Metal: a page-table entry is written in one 8-byte store | Written for this repository. Always on. |
 | Diagnostics: stopwatch timers, gap tracker, event trace, stall capture, slow steps, map call sites, per-texture upload records, memory-state fields, heartbeat probe, memory account | Written for this repository. Off by default except the cheap memory-state fields. |
 | Metal bridge: residency update variants (`MACBOX_METAL_RES_DEFER` and related switches) | Written for this repository. Off by default. |
 | DirectStorage: in-memory cache of decoded results (`MACBOX_DSTORAGE_MEMCACHE`) | Written for this repository. Off by default. |

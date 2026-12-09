@@ -8,6 +8,26 @@ are in `docs/macos.md` and are not repeated here. `README.md` section 5 lists wh
 unless the "Tested values" column says otherwise**. "Played" means the value in `play.sh`; "—" means it is not set
 there, so the code default applies.
 
+## Interior lighting (README 8.7)
+
+| Name | Code default | Played | What it does | Tested values |
+|---|---|---|---|---|
+| `MACBOX_BVH_ADDRESS` | off | `1` | upstream PR #53: a ray-tracing structure view gives shaders the structure's address, and the memory holding it (the title buffer holding the root, else the pages of the 4 MiB window around it that title memory holds then) is named in the page table, readable and writable. Pages leave that naming when their memory is unmapped. Needs `MACBOX_BVH_BUILDER=1` (`run.sh`'s default) and `MACBOX_BVH_MISS` unset. No shader is translated again for it | 0, 1 (single short runs: GPU about +7 ms a frame; about 2 fps less where the GPU is the limit, none in fast driving) |
+
+With the switch on, the 5-second `metal frame summary` line ends in
+`bvh=[addr=on views= placed=(off=) named=<buf>/<win>(<MiB>) empty= covered= cut= miss=<pages>/<regions>]`, counted
+over those 5 seconds:
+
+| Field | What it counts |
+|---|---|
+| `views` | descriptor slots written with a structure's address |
+| `placed` | structure views of placed memory, which get no address from this switch; `off`: those whose location is neither 0 nor the placed memory's address |
+| `named` | structure namings made: title buffers / windows, and the MiB they added |
+| `empty` | roots over memory nothing holds yet (nothing named; tried again next time) |
+| `covered` | roots already named |
+| `cut` | pages that left a structure naming because their memory was unmapped |
+| `miss` | pages shaders touched through the page table and found unnamed, and 256 MiB regions with no page block at all: memory shaders still cannot read (any shader, not only ray tracing) |
+
 ## Residency updates (README 8.2)
 
 | Name | Code default | Played | What it does | Tested values |

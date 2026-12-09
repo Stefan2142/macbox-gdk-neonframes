@@ -90,6 +90,10 @@ export MACBOX_HELD_LIMIT_MIB=16384
 # Changes to report the title's own memory only: off.
 export MACBOX_XMEM_WS_TITLE_ONLY=0
 unset MACBOX_XMEM_WS_WALK
+# 8.7 interior lighting (upstream PR #53): GPU +7 ms a frame, about 2 fps less where the GPU is the limit, none in fast driving; MACBOX_BVH_ADDRESS=0 ./play.sh turns it off.
+export MACBOX_BVH_ADDRESS="${MACBOX_BVH_ADDRESS:-1}"
+# Never from your shell: MACBOX_BVH_MISS=1 makes every ray miss (and translates every shader again); the builder stays at run.sh's default (1).
+unset MACBOX_BVH_MISS MACBOX_BVH_BUILDER
 
 # --- instrumentation (README section 7), as played ------------------------------------------------------------------
 # Stopwatch timers and gap tracker: on (with MACBOX_METAL_STATS=1).
