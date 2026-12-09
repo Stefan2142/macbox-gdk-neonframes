@@ -14,3 +14,21 @@
 Changes to the imported source on December 1, 2026 include store entitlement handling, diagnostic output checks, replacement loader test inputs and removal of a benchmark attributed to title shader disassembly. Keep upstream notices with redistributed files. Resolve the outstanding source and license questions before publishing the full workspace.
 
 FFmpeg references: [decoder](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/wmaprodec.c) and [tables](https://github.com/FFmpeg/FFmpeg/blob/n7.1/libavcodec/wmaprodata.h). These references identify the notices. The exact FFmpeg import revision is unrecorded.
+
+## macbox-gdk-neonframes (December 9, 2026)
+
+This repository is modified from upstream macbox-gdk (`https://github.com/0xjohnnydev/macbox-gdk`) at commit `5558f45`. Upstream's text above is unchanged.
+
+| Part | Source and author |
+|---|---|
+| Audio: APU Opus/DSP decoding off the caller's thread, macOS audio thread scheduling | Upstream pull request #85 by gdemontalivet, carried as its own commit with its original author. |
+| Metal: wraps and standalone textures in their own residency set; private textures outside heaps | Upstream pull request #98 by Nick Spreen, carried as its own commit with its original author. |
+| Metal: opt-in amortized view-cache pruning and clean texture page verification | Upstream pull request #92 by gdemontalivet, carried as its own commit with its original author. |
+| Metal: indirect mesh records of `(n, 0, 0)` run as `(n, 1, 1)` | Fix described in upstream issue #66 (reported by maaalrey; the issue credits zeex64 for the explanation and the fix). |
+| Metal: descriptor sync scans in parallel from 8,192 slots (was 32,768), always on | The threshold value was taken from another fork of upstream. |
+| Diagnostics: stopwatch timers, gap tracker, event trace, stall capture, slow steps, map call sites, per-texture upload records, memory-state fields, heartbeat probe, memory account | Written for this repository. Off by default except the cheap memory-state fields. |
+| Metal bridge: residency update variants (`MACBOX_METAL_RES_DEFER` and related switches) | Written for this repository. Off by default. |
+| DirectStorage: in-memory cache of decoded results (`MACBOX_DSTORAGE_MEMCACHE`) | Written for this repository. Off by default. |
+| Loader: log-only title hooks (`MACBOX_TITLE_HOOKS`) | Written for this repository. Off by default. Data tied to a specific title build is not part of this repository (`docs/title-build-data.md`). |
+| Metal: texture uploads follow the views' level (`MACBOX_TEX_FOLLOW_MIN`), never-uploaded unnamed textures left out (`MACBOX_TEX_SKIP_UNNAMED`) | Written for this repository. Off by default. |
+| Metal: per-frame caps on releases and evictions, lazy residency removals, title-only working set (`MACBOX_REAP_MAX_PER_FRAME`, `MACBOX_EVICT_MAX_PER_PASS`, `MACBOX_RES_REMOVE_LAZY`, `MACBOX_HELD_LIMIT_MIB`, `MACBOX_XMEM_WS_TITLE_ONLY`) | Written for this repository. Off by default. |
