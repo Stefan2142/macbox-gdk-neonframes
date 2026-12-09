@@ -151,8 +151,16 @@ impl Table {
     /// address `va`, or nothing.
     fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
         let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
-        self.set(LEVEL1 + 2 * entry, index);
-        self.set(LEVEL1 + 2 * entry + 1, low);
+        // mac: the pair index and the low dword in ONE aligned 8-byte store
+        // (the entry is at an even dword of a 64 KiB-aligned table); the
+        // translated shaders read both dwords in one 8-byte load
+        // (`gdk_shader` lower.rs, `memory_entry`). Two separate stores could
+        // hand a reader the new index with the old low dword (an offset into
+        // the wrong place of the new wrap).
+        let at = LEVEL1 + 2 * entry;
+        debug_assert!(at + 1 < TABLE_DWORDS && at.is_multiple_of(2));
+        // SAFETY: inside the table; 8-byte aligned (even dword of a page-aligned allocation).
+        unsafe { self.dwords.at.cast::<u64>().add(at / 2).write_volatile(u64::from(index) | u64::from(low) << 32) };
     }
 
     /// Id `id`'s pair: `len` bytes at GPU address `gpu` (0: null).
