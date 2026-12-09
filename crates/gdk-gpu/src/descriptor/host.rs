@@ -2026,7 +2026,12 @@ fn write_address(data: usize, index: usize, view: Option<&View>) {
 /// for programs that read a descriptor's dwords as data,
 /// `gdk_shader::emit::Options::descriptor_as_data`), else 0 as before.
 pub(super) fn address_words(view: Option<&View>, records: bool) -> [u32; 4] {
-    if let Some(location) = view.and_then(structure_location) {
+    // mac: only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`); off,
+    // such a view gives 0 as before.
+    if crate::bvh_address::address()
+        && let Some(location) = view.and_then(structure_location)
+    {
+        crate::bvh_address::note_view();
         return [location as u32, (location >> 32) as u32 & 0xFFFF, 0, 0];
     }
     let address = view.and_then(buffer_range).map_or(0, |(a, _)| a);
@@ -3782,12 +3787,36 @@ mod tests {
         (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
         let view = View::Shader(0, Some(desc));
         assert_eq!(structure_location(&view), Some(location));
+        // mac: behind `MACBOX_BVH_ADDRESS=1`.
+        crate::bvh_address::force(Some(true));
         assert_eq!(address_words(Some(&view), true), [location as u32, 1, 0, 0]);
+        crate::bvh_address::force(None);
         // Another dimension, or no location: not a structure.
         desc[1] = 1;
         assert_eq!(structure_location(&View::Shader(0, Some(desc))), None);
         assert_eq!(structure_location(&View::Shader(0, Some([0, 11, 0, 0, 0, 0, 0, 0, 0, 0]))), None);
         assert_eq!(structure_location(&View::Shader(0, None)), None);
+    }
+
+    /// mac: without `MACBOX_BVH_ADDRESS=1` a structure view's address words
+    /// are the old zeros, with or without record counts; with it, the
+    /// location, and a view of another kind is unchanged by it.
+    #[test]
+    fn a_structure_views_address_is_zero_with_the_switch_off() {
+        let location = 0x77_4000_1200u64;
+        let mut desc = [0u32; 10];
+        (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
+        let view = View::Shader(0, Some(desc));
+        crate::bvh_address::force(Some(false));
+        assert_eq!(address_words(Some(&view), true), [0; 4]);
+        assert_eq!(address_words(Some(&view), false), [0; 4]);
+        let constant = View::Constant(0x77_4000_0000, 256);
+        let off = address_words(Some(&constant), true);
+        crate::bvh_address::force(Some(true));
+        assert_eq!(address_words(Some(&view), false), [0x4000_1200, 0x77, 0, 0]);
+        assert_eq!(address_words(Some(&constant), true), off, "other views as before");
+        assert_eq!(address_words(None, true), [0; 4]);
+        crate::bvh_address::force(None);
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.

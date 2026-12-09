@@ -755,6 +755,209 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     m.release(pipeline.handle);
 }
 
+/// mac (`MACBOX_BVH_ADDRESS`; `crate::bvh_address`): a ray-tracing
+/// structure view (dimension 11, no resource) at a location in wrapped
+/// title memory no buffer covers. Switch off: its entry is the null view and
+/// its slot is cached as a sampler's (the early return for views without a
+/// resource), nothing is named, and pages-test.hlsl reading at the location
+/// through the page table misses. Switch on: the same entry and early
+/// return, and the memory holding it is named (a 4 MiB window: no title
+/// buffer holds it), readable and writable, so the shader reads the pattern
+/// there and a write through it lands.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_structure_views_memory_is_read_through_the_page_table_only_with_its_switch() {
+    use crate::bvh_address::force;
+    use crate::descriptor::View;
+    use crate::descriptor::metal::{entry_for_test, null_view_for_test};
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_structure_views_memory_is_read_through_the_page_table_only_with_its_switch";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
+            Param { kind: ParamKind::Srv, register: 0, space: 2, visibility: Visibility::All },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(true),
+    };
+    let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // 12 MiB of ours, never freed: the windows this test names stay while
+    // their memory does, so they must lie on memory no later allocation of
+    // another test can take. Two 4 MiB-aligned windows fit.
+    const MIB4: u64 = 4 << 20;
+    // SAFETY: a plain allocation of fresh pages.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), 12 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(at, 0);
+    let arena = (at + MIB4 - 1) & !(MIB4 - 1);
+    assert!(arena + 2 * MIB4 <= at + (12 << 20));
+    // SAFETY: inside the allocation.
+    let words = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, (12 << 20) / 4) };
+    for (k, w) in words.iter_mut().enumerate() {
+        *w = 5000 + k as u32;
+    }
+    let word_at = |a: u64| 5000 + ((a - at) / 4) as u32;
+    memory::wrap(at as usize, 12 << 20);
+    let written = Memory::new(1 << 16);
+    pages::name_buffer(written.at as u64, written.len as u64);
+    memory::wrap(written.at as usize, written.len);
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (table, _) = heap.memory().expect("the twin's page table");
+    let run = |from: u64, out: u64| {
+        let mut arguments = Vec::new();
+        for v in [from as u32, (from >> 32) as u32, out as u32, (out >> 32) as u32] {
+            arguments.extend(v.to_le_bytes());
+        }
+        arguments.extend(table.to_le_bytes());
+        let mut s = Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    };
+    // The structure's root, 256-byte aligned as the hardware takes it.
+    let location = arena + 0x2_0100;
+    let mut desc = [0u32; 10];
+    (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
+    let view = View::Shader(0, Some(desc));
+    let null = null_view_for_test(Some(&desc));
+
+    force(Some(false));
+    assert_eq!(entry_for_test(&view), (null, true), "off: the null view, cached (the early return)");
+    run(location, written.at as u64);
+    let out = &written.words()[..64];
+    assert!(out.iter().all(|&w| w == 0xdead), "off: the structure's memory misses: {:x?}", &out[..8]);
+
+    force(Some(true));
+    assert_eq!(entry_for_test(&view), (null, true), "on: the same entry and early return");
+    run(location, written.at as u64 + 0x100);
+    for (i, &w) in written.words()[0x40..0x80].iter().enumerate() {
+        assert_eq!(w, word_at(location) + i as u32 + 1, "on: dword {i} of the structure read through the table");
+    }
+    // The window's last page too, and not the page past it.
+    run(arena + MIB4 - 0x100, written.at as u64 + 0x200);
+    assert_eq!(written.words()[0x80], word_at(arena + MIB4 - 0x100) + 1, "the window's last page");
+    run(arena + MIB4 + 0x1_0000, written.at as u64 + 0x300);
+    assert!(written.words()[0xc0..0x100].iter().all(|&w| w == 0xdead), "past the window: missing");
+    // Readable and writable, as upstream #53 names it: a write lands.
+    run(written.at as u64, location);
+    let first = written.words()[0];
+    assert_eq!(words[((location - at) / 4) as usize], first + 1, "a write through the structure's window lands");
+    force(None);
+
+    memory::unwrap(written.at as usize, 0);
+    pages::buffer_released(written.at as u64, written.len as u64);
+    drop(heap);
+    m.release(pipeline.handle);
+    // `at` stays allocated and wrapped (see above).
+}
+
+#[cfg(macbox_dxc_metal)]
+const BVH_ADDRESS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-bvh-address.dxil"));
+
+/// mac (`MACBOX_BVH_ADDRESS`): the structure's address reaches the shader
+/// as a walker takes it, through the descriptor: the title makes a
+/// structure view (`CreateShaderResourceView`, dimension 11, no resource) in
+/// its descriptor memory, the view heap twin mirrors that slot (its entry
+/// and its view-address words), and bvh-address-test.hlsl reads the root
+/// from the view addresses (`t1`) and the structure through the page table.
+/// Off: the slot's address is 0 and the read misses. On: the structure's
+/// dwords are read.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_structure_views_address_reaches_the_shader_through_the_descriptor() {
+    use crate::bvh_address::force;
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_structure_views_address_reaches_the_shader_through_the_descriptor";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
+            Param { kind: ParamKind::Srv, register: 0, space: 2, visibility: Visibility::All },
+            Param { kind: ParamKind::Srv, register: 1, space: 2, visibility: Visibility::All },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(true),
+    };
+    let container = with_root_signature(BVH_ADDRESS, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    // 12 MiB of ours, never freed (the structure window stays while its
+    // memory does).
+    const MIB4: u64 = 4 << 20;
+    // SAFETY: a plain allocation of fresh pages.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), 12 << 20, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+    assert_ne!(at, 0);
+    let arena = (at + MIB4 - 1) & !(MIB4 - 1);
+    // SAFETY: inside the allocation.
+    let words = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, (12 << 20) / 4) };
+    for (k, w) in words.iter_mut().enumerate() {
+        *w = 9000 + k as u32;
+    }
+    let word_at = |a: u64| 9000 + ((a - at) / 4) as u32;
+    memory::wrap(at as usize, 12 << 20);
+    let written = Memory::new(1 << 16);
+    pages::name_buffer(written.at as u64, written.len as u64);
+    memory::wrap(written.at as usize, written.len);
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (table, addresses) = heap.memory().expect("the twin's page table and view addresses");
+    // The title's descriptor memory: one slot record.
+    let slot = Memory::new(1 << 16);
+    let location = arena + 0x3_0100;
+    let mut desc = [0u32; 10];
+    (desc[1], desc[4], desc[5]) = (11, location as u32, (location >> 32) as u32);
+    let run = |out: u64| {
+        let mut arguments = Vec::new();
+        for v in [0u32, 0, out as u32, (out >> 32) as u32] {
+            arguments.extend(v.to_le_bytes());
+        }
+        arguments.extend(table.to_le_bytes());
+        arguments.extend(addresses.to_le_bytes());
+        let mut s = Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    };
+    force(Some(false));
+    crate::descriptor::create_srv(std::ptr::null_mut(), std::ptr::null_mut(), &desc, slot.at as u64);
+    heap.mirror(0, slot.at as u64);
+    assert_eq!(heap.address_words_for_test(0), Some([0; 4]), "off: the slot's address words");
+    run(written.at as u64);
+    assert!(written.words()[..64].iter().all(|&w| w == 0xdead), "off: address 0, a miss: {:x?}", &written.words()[..8]);
+    // Views are recorded once per description (a slot holding the same one
+    // again is not mirrored again): the switch's view is another structure's.
+    force(Some(true));
+    let location = location + 0x100;
+    (desc[4], desc[5]) = (location as u32, (location >> 32) as u32);
+    crate::descriptor::create_srv(std::ptr::null_mut(), std::ptr::null_mut(), &desc, slot.at as u64);
+    heap.mirror(0, slot.at as u64);
+    assert_eq!(heap.address_words_for_test(0), Some([location as u32, (location >> 32) as u32 & 0xFFFF, 0, 0]), "on: the slot's address words");
+    run(written.at as u64 + 0x100);
+    for (i, &w) in written.words()[0x40..0x80].iter().enumerate() {
+        assert_eq!(w, word_at(location) + i as u32 + 1, "on: dword {i} of the structure, through its descriptor");
+    }
+    force(None);
+    memory::unwrap(written.at as usize, 0);
+    pages::buffer_released(written.at as u64, written.len as u64);
+    drop(heap);
+    m.release(pipeline.handle);
+}
+
 #[cfg(macbox_dxc_metal)]
 const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
 

@@ -865,6 +865,8 @@ impl Metal {
             let tslow = crate::diag_mem::tslow_text(&ts, &p.mem.ts_window);
             p.mem.ts_window = ts;
             let hb = crate::diag_heartbeat::window_text(&mut p.hb);
+            // mac: `bvh=[...]` only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`).
+            let bvh = crate::bvh_address::window_text();
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -897,6 +899,7 @@ impl Metal {
                 tslow = %tslow,
                 xmem = %crate::diag_xmem::window_text(),
                 hb = hb.as_ref().map(tracing::field::display),
+                bvh = bvh.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             // mac: the memory account (nothing without MACBOX_DIAG_ACCT=1).

@@ -87,6 +87,9 @@ mod diag_heartbeat;
 // mac: per-frame caps on releases and evictions (switches, default off).
 #[cfg(any(windows, test))]
 mod mem_caps;
+// mac: `MACBOX_BVH_ADDRESS` (default off): the ray-tracing structure's
+// address on Metal; its counters.
+mod bvh_address;
 // mac: `MACBOX_TEX_FOLLOW_MIN`, uploads and write watches that follow
 // a texture's latest view; its rules are plain functions, tested everywhere.
 mod follow_mip;

@@ -80,6 +80,9 @@ const SLOT_LOCKS: usize = 256;
 /// or re-parsing `D3D12_*_DESC` fields.
 #[derive(Clone, Copy)]
 struct PlacedBufMeta {
+    /// mac: a structure view's `Location` (dimension 11, shader view; `None`
+    /// for any other), for `crate::bvh_address`'s `placed=` count only.
+    structure: Option<u64>,
     buf_offset: u64,
     buf_size: u64,
     stand_in: u64,
@@ -121,7 +124,9 @@ fn placed_buf_meta_from_shape(shape: super::inline::Shape) -> Option<PlacedBufMe
     let records_word = super::host::address_words(Some(&dummy), crate::shader_cache::descriptor_as_data())[2];
     let stride_val = super::host::view_stride(&dummy) | super::host::view_kind(&dummy);
     let stand = stand_in(desc10[0]).unwrap_or(0);
+    let structure = (!unordered && desc10[1] == 11).then(|| u64::from(desc10[4]) | u64::from(desc10[5]) << 32);
     Some(PlacedBufMeta {
+        structure,
         buf_offset,
         buf_size,
         stand_in: stand,
@@ -590,6 +595,14 @@ impl MetalHeap {
         self.memory.as_ref().map(|(t, a, _)| (t.gpu(), a.gpu))
     }
 
+    /// Tests (mac): slot `index`'s view-address words.
+    #[cfg(all(test, macbox_dxc_metal))]
+    pub(crate) fn address_words_for_test(&self, index: u32) -> Option<[u32; 4]> {
+        let (_, addresses, _) = self.memory.as_ref()?;
+        // SAFETY: 16 bytes per slot, `index` below the heap's count.
+        (index < self.count).then(|| unsafe { addresses.at.cast::<[u32; 4]>().add(index as usize).read() })
+    }
+
     /// A view heap's view-stride table (GPU address, the root SRV `t255`).
     pub(crate) fn strides(&self) -> Option<u64> {
         self.strides.as_ref().map(|s| s.gpu)
@@ -992,6 +1005,13 @@ impl MetalHeap {
                         && let Some(pm) = placed_buf_meta(shape_id)
                     {
                         k_plc += 1;
+                        // mac: structure views of placed buffer memory take
+                        // this path, not `entry()`: counted here too.
+                        if let Some(location) = pm.structure
+                            && crate::bvh_address::address()
+                        {
+                            crate::bvh_address::note_placed(location != 0 && location != addr);
+                        }
                         let va = addr.wrapping_add(pm.buf_offset);
                         let words = if pm.has_host_range {
                             let ha = addr.wrapping_add(pm.host_offset);
@@ -2142,8 +2162,11 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         View::Shader(resource, desc) | View::Unordered(resource, _, desc) => {
             let unordered = matches!(view, View::Unordered(..));
             // A ray-tracing structure's view: shaders walk it by address.
-            if let Some(location) = super::host::structure_location(view) {
-                pages::name_holding(location, 1);
+            // mac: only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`).
+            if crate::bvh_address::address()
+                && let Some(location) = super::host::structure_location(view)
+            {
+                crate::bvh_address::note_named(pages::name_structure(location));
             }
             if *resource == 0 {
                 meta.cache_sampler = true;
@@ -2167,6 +2190,12 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
         // memory, a buffer's as a view of the memory's range.
         View::Placed(unordered, resource, desc) => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            // mac: a structure view of placed memory gets no address here;
+            // counted with `MACBOX_BVH_ADDRESS=1`.
+            if !*unordered && desc[1] == 11 && crate::bvh_address::address() {
+                let location = u64::from(desc[4]) | u64::from(desc[5]) << 32;
+                crate::bvh_address::note_placed(location != 0 && location != address);
+            }
             if resource[0] == 1 {
                 let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
                 let words: Option<[u32; 10]> = desc[..10].try_into().ok();
@@ -2229,6 +2258,21 @@ fn unwritten(sampler: bool) -> Entry {
         [view, sampler]
     });
     e[usize::from(sampler)]
+}
+
+/// Tests (mac): [`entry`] of a shader view `view` outside a heap, and
+/// whether its slot is cached as a sampler's is (the early return for views
+/// without a resource); and the null view of `desc`.
+#[cfg(all(test, macbox_dxc_metal))]
+pub(crate) fn entry_for_test(view: &View) -> (Entry, bool) {
+    let mut meta = SlotMeta::default();
+    let e = entry(view, false, &mut meta);
+    (e, meta.cache_sampler)
+}
+
+#[cfg(all(test, macbox_dxc_metal))]
+pub(crate) fn null_view_for_test(desc: Option<&[u32; 10]>) -> Entry {
+    null_view(desc, false)
 }
 
 /// The entry of a view Metal has nothing for (D3D12's null views, made
