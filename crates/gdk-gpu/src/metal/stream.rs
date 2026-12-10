@@ -73,6 +73,11 @@ pub(crate) enum Kind {
     /// depth, motion vectors, and an optional crisp UI overlay.
     #[cfg(test)]
     MetalfxInterpolate = 31,
+    /// mac (`MACBOX_DRAIN_BEFORE`, `crate::drain_before`): the bridge commits
+    /// the command buffer it is filling and encodes what follows in a new
+    /// one. One operand word: 1 = then wait until the GPU has finished the
+    /// committed command buffer, 0 = do not wait.
+    Drain = 32,
 }
 
 /// Parameters for [`Stream::metalfx_interpolate`].
@@ -298,6 +303,15 @@ impl Stream {
             self.words.push(Self::BARRIER_NO_INDIRECT_WORD);
             self.commands += 1;
         }
+    }
+
+    /// mac (`MACBOX_DRAIN_BEFORE`): what was recorded before this point is
+    /// committed as a command buffer of its own before what follows is
+    /// encoded ([`Kind::Drain`]); `wait`: and the encoding waits until the
+    /// GPU has finished it. The library's look-ahead (indirect clamps
+    /// gathered over later commands) also stops here.
+    pub(crate) fn drain(&mut self, wait: bool) {
+        self.push(Kind::Drain, &[u64::from(wait)]);
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
@@ -983,5 +997,21 @@ mod tests {
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
         assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+    }
+
+    /// `MACBOX_DRAIN_BEFORE`'s command: kind 32, two words, the wait flag as
+    /// its operand (tools/macos/metal-bridge.sh `K_DRAIN` reads it so), and
+    /// it ends a run of barriers (a barrier after it is recorded again).
+    #[test]
+    fn drain_is_one_command_of_two_words() {
+        let mut s = Stream::default();
+        s.barrier();
+        s.drain(false);
+        s.drain(true);
+        s.barrier();
+        assert_eq!(s.commands(), 4);
+        let w = s.words();
+        assert_eq!(w[1..5], [32 | 2 << 16, 0, 32 | 2 << 16, 1]);
+        assert_eq!(w[5], Stream::BARRIER_WORD);
     }
 }

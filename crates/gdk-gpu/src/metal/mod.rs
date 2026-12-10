@@ -361,6 +361,9 @@ impl Metal {
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
         bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -373,6 +376,9 @@ impl Metal {
         unsafe { self.bridge.call(Call::Submit, &mut a) };
         // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
         bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -867,6 +873,9 @@ impl Metal {
             let hb = crate::diag_heartbeat::window_text(&mut p.hb);
             // mac: `bvh=[...]` only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`).
             let bvh = crate::bvh_address::window_text();
+            // mac: `drain=[...]` only with `MACBOX_DRAIN_BEFORE` set (`crate::drain_before`).
+            let drain = crate::drain_before::window_text(frames);
+            crate::drain_before::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -900,6 +909,7 @@ impl Metal {
                 xmem = %crate::diag_xmem::window_text(),
                 hb = hb.as_ref().map(tracing::field::display),
                 bvh = bvh.as_ref().map(tracing::field::display),
+                drain = drain.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
             // mac: the memory account (nothing without MACBOX_DIAG_ACCT=1).

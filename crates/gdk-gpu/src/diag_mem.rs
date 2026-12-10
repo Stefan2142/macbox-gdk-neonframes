@@ -12,7 +12,7 @@
 //!   every residency commit since the last present, in order. Path: `b`
 //!   batch (submit), `m` the submit's flush before a MetalFX split, `p` the
 //!   present, `f` the present's frame-generation commits, `h` the eager
-//!   helper. Set: `m` main, `c` churn (wraps and standalone textures).
+//!   helper, `d` the submit's flush at a `MACBOX_DRAIN_BEFORE` drain. Set: `m` main, `c` churn (wraps and standalone textures).
 //!   `+0` is a removal-only commit. `lost`: commits past the 16 handed out.
 //!   `pend`: removals applied to a set but not committed yet (bytes:
 //!   `allocatedSize` when removed).
@@ -45,8 +45,8 @@
 use std::fmt::Write;
 
 /// Residency commit paths, in the bridge's `RP_*` order.
-pub(crate) const PATHS: usize = 5;
-const PATH_NAMES: [&str; PATHS] = ["b", "m", "p", "f", "h"];
+pub(crate) const PATHS: usize = 6;
+const PATH_NAMES: [&str; PATHS] = ["b", "m", "p", "f", "h", "d"];
 /// Commit records handed out per present (`RES_REC_OUT`).
 pub(crate) const REC_OUT: usize = 16;
 /// Words per path in the bridge's totals: commits, adds, removes, add
@@ -296,6 +296,14 @@ mod tests {
 
     fn rec(path: u64, set: u64, adds: u64, rems: u64, ab: u64, rb: u64, ns: u64) -> [u64; 6] {
         [path | set << 8, adds, rems, ab, rb, ns]
+    }
+
+    /// The bridge's `RP_DRAIN` (5): a `MACBOX_DRAIN_BEFORE` drain's commit.
+    #[test]
+    fn a_drain_commit_has_its_own_path() {
+        let mut out = String::new();
+        commit_text(&mut out, &rec(5, 0, 3, 0, 1 << 20, 0, 200_000));
+        assert_eq!(out, "d.m+3(1M)-0(0M)=0.2");
     }
 
     #[test]

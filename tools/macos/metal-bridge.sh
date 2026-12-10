@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -236,8 +236,9 @@ struct res_set {
     unsigned long long removed, queued, queued_bytes;
 };
 // Commit paths (records, totals): batch, the batch's flush before a MetalFX
-// split, present, the present's frame-generation commits, the eager helper.
-enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_PATHS };
+// split, present, the present's frame-generation commits, the eager helper,
+// the batch's flush at a MACBOX_DRAIN_BEFORE drain (K_DRAIN).
+enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_DRAIN, RP_PATHS };
 // MACBOX_RES_REMOVE_LAZY=1 (default off). A removal no longer
 // goes into its set when the object is released; it waits in the set's
 // queue (the object retained: alive and resident, as a removed but
@@ -3813,6 +3814,8 @@ enum {
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DRAIN = 32,    // MACBOX_DRAIN_BEFORE: wait (1: and wait until the GPU has finished what is committed here);
+                     // the command buffer being filled is ended and committed, encoding goes on in a new one
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -4450,7 +4453,7 @@ static inline int bt_kclass(u64 kind)
 // buffers, residency-lock waits, residency commits, the command stream by
 // kind (draw, dispatch, indirect, copy, pass, state, upscale), commits.
 enum { SP_LOCK, SP_CB_NEW, SP_RES_LOCK, SP_RES_COMMIT, SP_K0, SP_CB_COMMIT = SP_K0 + 7, SP_COUNT };
-struct submit_args { u64 stream, words, ok, serial, bad; u64 ph[SP_COUNT]; };
+struct submit_args { u64 stream, words, ok, serial, bad; u64 ph[SP_COUNT]; u64 drains, drain_empty, drain_ns; };
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -4461,6 +4464,9 @@ static NTSTATUS submit(void *p)
         u64 bt_sub = bt_begin();
         u64 *sph = a->ph;
         for (int i = 0; i < SP_COUNT; i++) sph[i] = 0;
+        a->drains = 0;
+        a->drain_empty = 0;
+        a->drain_ns = 0;
         // k_nested: the residency and command-buffer parts timed inside the
         // current command (FLUSH_RESIDENCY / FLUSH_PRE_MFX), taken off its k_* time.
         u64 kn[7] = {0}, kmax[7] = {0}, k_t0 = 0, k_nested = 0;
@@ -4587,14 +4593,14 @@ static NTSTATUS submit(void *p)
                 gprof_cur = -1; \
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
-#define FLUSH_RESIDENCY() do { \
+#define FLUSH_RESIDENCY(path) do { \
             u64 _rl = bt_begin(); \
             os_unfair_lock_lock(&residency_lock); \
             u64 _rlns = bt_end(BT_RES_LOCK, _rl); \
             sph[SP_RES_LOCK] += _rlns; \
             u64 _r0 = st_on ? now_ns() : 0; \
             u64 _rc = bt_begin(); \
-            if (commit_residency_locked(0, RP_MFX)) { \
+            if (commit_residency_locked(0, (path))) { \
                 if (st_on) st_rcom_ns += now_ns() - _r0; \
                 st_rcom++; \
             } \
@@ -4603,10 +4609,13 @@ static NTSTATUS submit(void *p)
             k_nested += _rlns + _rcns; \
             os_unfair_lock_unlock(&residency_lock); \
         } while (0)
-#define FLUSH_PRE_MFX() do { \
+// The command buffer being filled is ended and committed, and encoding goes
+// on in a new one; `path`: whose residency commit this is (RP_MFX, RP_DRAIN).
+#define FLUSH_PRE_MFX() FLUSH_COMMIT(RP_MFX)
+#define FLUSH_COMMIT(path) do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER } \
-            FLUSH_RESIDENCY(); \
+            FLUSH_RESIDENCY(path); \
             if (cb_encoded) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
                 u64 _pre_ser = last_serial + 1; \
@@ -6408,6 +6417,29 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_DRAIN: {
+                // MACBOX_DRAIN_BEFORE (crates/gdk-gpu/src/drain_before.rs): FLUSH_COMMIT ends the
+                // encoders, commits residency and the command buffer with a completion handler, and
+                // opens a new command buffer, as before an upscaler; with nothing encoded since the
+                // last commit it commits nothing (counted as empty). The clamp look-ahead stops here
+                // (K_DRAIN is not in its list of kinds it may pass).
+                // Its residency commit is booked under its own path (RP_DRAIN, `d` in `res=[...]`);
+                // the `:wait` wait is taken off this command's k_* time (it is in `drain=[... ms=]`).
+                if (len != 2) { ok = 0; break; }
+                u64 dr_t0 = now_ns();
+                id<MTLCommandBuffer> dr_prev = commands;
+                FLUSH_COMMIT(RP_DRAIN);
+                if (dr_prev == commands) {
+                    a->drain_empty++;
+                } else if (o[0]) {
+                    u64 dr_w0 = now_ns();
+                    [dr_prev waitUntilCompleted];
+                    k_nested += now_ns() - dr_w0;
+                }
+                a->drains++;
+                a->drain_ns += now_ns() - dr_t0;
+                break;
+            }
             default:
                 ok = 0;
             }
@@ -6436,6 +6468,7 @@ static NTSTATUS submit(void *p)
 #undef END_BLIT
 #undef END_RENDER
 #undef FLUSH_PRE_MFX
+#undef FLUSH_COMMIT
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
