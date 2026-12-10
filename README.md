@@ -26,12 +26,17 @@ backend.
 
   See [section 6](#6-the-base-that-is-played).
 - **Additions.** Deferred residency updates, an in-memory cache of decoded DirectStorage data, two texture-upload
-  rules, per-frame caps on memory release, the interior-lighting fix of upstream PR #53 behind a switch, and a set
-  of diagnostics.
+  rules, per-frame caps on memory release, the interior-lighting fix of upstream PR #53 behind a switch, a fix for
+  flickering distant vegetation that you point at your title's cull program, and a set of diagnostics.
   - Every addition of this fork sits behind its own switch and is **off by default in the code**.
-  - `play.sh` turns on the set that was played.
+  - `play.sh` turns on the set that was played. The vegetation fix needs a value for your title, which you find
+    and pass yourself (8.8).
   - Two small changes have no switch and are always on: the threshold change in the base, and page-table entries
     written in one 8-byte store (8.7).
+- **A workaround in the played set.** Part of the picture stayed out of focus while the camera stood still.
+  `play.sh` passes upstream's `MACBOX_SKIP_PIPELINES` from your environment; pointed at the title's
+  depth-of-field composite, it removes the blur and with it all depth of field. Like 8.8, the value belongs to your
+  title and is not shipped ([section 12](#12-known-problems-and-what-is-still-to-be-done), item 8).
 - **How the fixes were found.** Most of them exist because the instrumentation built for this work
   ([section 7](#7-the-instrumentation-how-the-problems-were-found)) showed where the time and the memory went.
 - **Licence.** GPL-3.0-or-later, the same as upstream (see `LICENSE` and `docs/provenance.md`).
@@ -43,7 +48,8 @@ backend.
   minute** than either, and a shorter worst frame in every run
   ([section 2](#2-comparison-with-upstream-and-with-another-fork)). Those runs were made without the interior-lighting
   fix (8.7), which `play.sh` now turns on: it adds about 7 ms of GPU time a frame, which costs about 2 fps where the
-  GPU is the limit and none in fast driving.
+  GPU is the limit and none in fast driving. They were also made without the vegetation fix (8.8), which cost
+  0.09 ms of CPU a frame in its one run, and without the depth-of-field workaround (section 12, item 8).
 - **Scope.** A personal experiment. It was tested on **one machine** ([section 3](#3-test-machine-and-software)),
   with one title, by one player. Nothing here has been checked on another Mac.
 
@@ -138,7 +144,8 @@ compared with the session it shared:
   the same outside 1 Hz poller for every build. "Typical run" is the middle one of a build's runs by worst frame.
 - **Without the interior-lighting fix:** all eight runs were made without it. With it on, as `play.sh` now sets it,
   GPU time is about 7 ms higher; fps is about 2 lower where the GPU is the limit, and did not change in fast driving
-  (8.7). The hitch rows were not measured with it.
+  (8.7). They were also made without the vegetation fix (8.8): about 0.09 ms of CPU a frame in its one run; and
+  without the depth-of-field workaround (section 12, item 8). The hitch rows were not measured with any of them.
 - **Which code:** this fork's runs used the working tree this repository was made from. It differs from the
   published tree only in comments, one renamed log field, a few lint fixes and the call-site table that is now
   read from a file ([section 13](#13-what-is-not-in-this-repository)). The published tree itself was built and
@@ -286,6 +293,7 @@ Everything `play.sh` exports.
 | `MACBOX_TEXTURE_BACK` | `1` | off | Copies four kinds of shader-written textures back into title memory |
 | `MACBOX_HOT_OPEN` | `4` | `4` on Metal | Pages the title rewrites every time are copied instead of guarded |
 | `MACBOX_METAL_STATS` | `1` | off | Profiler level 1: counters and the `metal frame summary` / `metal long frame` lines. Also enables this fork's timers |
+| `MACBOX_SKIP_PIPELINES` | the title's depth-of-field composite; **yours from your environment** (none ships) | not set | Pipelines with these shaders (16-digit hashes) get no host pipeline and their draws are dropped. Played to remove a blur that stayed while the camera stood still ([section 12](#12-known-problems-and-what-is-still-to-be-done), item 8). `MACBOX_SKIP_PIPELINES=<hash> ./play.sh` |
 | `MACBOX_BVH_MISS`, `MACBOX_BVH_BUILDER` | cleared (never taken from your shell) | off; `1` from `run.sh` | The ray-tracing switches stay at upstream's defaults: `MACBOX_BVH_MISS=1` would make every ray miss, `MACBOX_BVH_BUILDER=0` would leave the structure unbuilt |
 
 **PR #92's switches, held off**
@@ -300,6 +308,8 @@ Everything `play.sh` exports.
 | Switch | Played | What it does |
 |---|---|---|
 | `MACBOX_BVH_ADDRESS` | `1` | 8.7 interior lighting (upstream PR #53): GPU +7 ms a frame; about 2 fps less where the GPU is the limit, none in fast driving. `MACBOX_BVH_ADDRESS=0 ./play.sh` turns it off |
+| `MACBOX_DRAIN_BEFORE` | the title's cull program, `:cut`; **yours from your environment** (none ships) | 8.8 distant vegetation stops flickering: the command buffer is committed before that program's indirect dispatch. `MACBOX_DRAIN_BEFORE=<hash prefix> ./play.sh` |
+| `MACBOX_DRAIN_BEFORE_LOG` | off; never taken from your shell | 8.8 log-only helper for finding that value. `DRAIN_LOG=1 ./play.sh` turns it on for one run |
 | `MACBOX_METAL_RES_DEFER` | `1` | 8.2 deferred residency updates |
 | `MACBOX_METAL_RES_EAGER`, `_PREWARM_HEAP`, `_EAGER_MAIN` | `0` | other residency variants, off |
 | `MACBOX_DSTORAGE_MEMCACHE`, `_ZLIB` | `1`, `1` | 8.3 decode cache, BCPack and zlib-only data |
@@ -430,6 +440,7 @@ set it to `0` in `play.sh`. Each subsection says which build it was measured on.
 | Area | Additions |
 |---|---|
 | Ray-traced lighting | 8.7 interior lighting (upstream PR #53) |
+| Command-buffer order | 8.8 a commit before the vegetation cull's indirect dispatch |
 | Residency updates | 8.2 deferred residency updates |
 | Streaming / decoding of data | 8.3 DirectStorage decode cache |
 | Texture upload policy | 8.4 mip follow, 8.5 unnamed-texture rule |
@@ -442,6 +453,7 @@ means no effect in that column was looked for.
 | Addition (switches) | Fast driving | Aiming / zooming | General smoothness | Memory |
 |---|---|---|---|---|
 | 8.7 Interior lighting (`MACBOX_BVH_ADDRESS`): **interiors are lit as they should be**, by the player's account (one run) | one pair on the same stretch, same car and speed: 22.5 → 22.7 fps, GPU 35.8 → 42.4 ms; the CPU side sets the pace there, so no fps lost | — | GPU +7 ms a frame everywhere; about 2 fps less where the GPU is the limit (measured standing and moving slowly) | — |
+| 8.8 Commit before the cull (`MACBOX_DRAIN_BEFORE`, your value): **distant trees stop flickering**, by the player's account (one run) | — | — | one run, with the interior-lighting fix off: 27.8 fps and GPU 32.9 ms a frame (medians); with that fix on, GPU time is about 7 ms higher (8.7). About one cut a frame, 0.09 ms of CPU a frame, no GPU errors | — |
 | 8.2 Deferred residency updates (`MACBOX_METAL_RES_DEFER`) | — | — | largest residency-add wait in a long frame 55–75 → 4.6 ms. Effect on the number and size of hitches not shown | — |
 | 8.3 Decode cache (`MACBOX_DSTORAGE_MEMCACHE*`) | not measured in isolation | not measured in isolation | decode time inside long frames down: BCPack 127 → 46 ms, zlib 233 → 142 ms per long frame (not a strict pair). Long frames per minute not reduced | costs about 3 GiB (its two caps) |
 | 8.4 Mip follow (`MACBOX_TEX_FOLLOW_MIN`) | — | — | one pair over the same route (driving and aims), background-tool bursts excluded: long frames 43 → 17, time in them 7.0 → 2.4 s, worst 742 → 363 ms. Confounders in 8.4 | — |
@@ -608,6 +620,54 @@ means no effect in that column was looked for.
   - The player: interiors now look right.
   - These are single short runs; the numbers are a first reading, not settled ones.
 
+### 8.8 Distant vegetation: a commit before the cull's indirect dispatch
+
+- **Problem.** Distant trees and bushes flickered, popping in and out even while the camera stood still
+  (section 12, item 7). The title decides what vegetation to draw in a compute pass (a cull) that is dispatched
+  indirectly: its group count is written by GPU passes earlier in the same frame. When those passes were in the
+  same Metal command buffer as the cull's indirect dispatch, the dispatch read a stale group count, and in random
+  frames its draws got no geometry. That cause is inferred from what the fix did; it was not reproduced in a test.
+- **Switch.** `MACBOX_DRAIN_BEFORE=<hash prefix>[,<hash prefix>...][:cut|:wait]`. Off in the code. Before each
+  indirect dispatch of a compute program whose shader hash starts with one of the prefixes, the Metal bridge
+  commits the command buffer it is filling (by the same path as its commit before the upscaler) and encodes the
+  dispatch in a new one. `:cut`, the default and the played form, goes on at once; `:wait` also waits for the GPU
+  and was not played.
+- **Your value.** The program to name belongs to the title, so no value ships here. `play.sh` takes it from your
+  environment: `MACBOX_DRAIN_BEFORE=<hash prefix> ./play.sh`. To find it:
+  1. Start once with `DRAIN_LOG=1 ./play.sh` and stand for a minute where distant vegetation flickers. Just before
+     each 5-second frame summary, a `MACBOX_DRAIN_BEFORE_LOG:` line lists the compute programs that had indirect
+     dispatches, with dispatches per frame and how many of them had a count buffer (`counted`): first every
+     program at 4 or fewer per frame, then the most dispatched ones.
+  2. Look for a program dispatched about once or twice per frame, whose group count an earlier pass of the same
+     frame writes. In our one run with the earlier helper the cull was dispatched once or twice per frame; the
+     grouped list has not been tried against a title yet. The log does not see which pass wrote a count, so it
+     narrows the choice; it does not pick the program for you.
+  3. Try the candidates. The switch takes several prefixes separated by commas, so name half of them, see whether
+     the flicker stops, and halve again. Eight hex digits of a hash are enough.
+  4. With the right one, the frame summary's `drain=[...]` shows about one or two commits a frame (`n=`) and the
+     flicker is gone. `n=0` means the named programs had no indirect dispatches.
+
+  The helper takes a lock on every indirect dispatch: use it to find the value, not to play.
+- **Build.** The working tree this repository was made from, with the title's cull program named with `:cut`,
+  and **with the interior-lighting fix off** (`MACBOX_BVH_ADDRESS=0`), which `play.sh` now turns on. The run used
+  the switch's first version; the published code differs in bookkeeping and in the log helper, not in what is
+  committed when.
+- **Measured effect.** One run of about 5 minutes, from the same save as every run:
+  - the distant trees that flickered while the camera stood still stayed steady; the player: "nothing flickers any
+    more";
+  - the command buffer was cut about once a frame (median 1.0 of the 5 s windows, at most 2.2), costing 0.09 ms of
+    CPU a frame (at most 0.64 ms); no GPU errors;
+  - 27.8 fps and GPU 32.9 ms a frame (medians), measured with the interior-lighting fix off; with it on the GPU time
+    is about 7 ms higher, see 8.7. There was no run without the switch that night to compare with.
+- **Caveats.**
+  - One run. The flicker had been there in every earlier run from the same save.
+  - The value is per title, and you have to find it (above).
+  - Ruled out on the way, each in one or two short runs: flipping the upscaler's jitter sign (three variants),
+    honouring the samplers' LOD bias, frame interpolation off, the spatial upscaler instead of the temporal one,
+    `MACBOX_METAL_SERIAL_COMPUTE=pipeline` and `=1`, and `MACBOX_METAL_DIRECT_INDIRECT_COMPUTE=0`.
+- **Counters.** `drain=[...]` on the 5-second `metal frame summary` line, and residency commits under path `d`
+  (`docs/neonframes-switches.md`).
+
 ## 9. First run and the shader / Metal pipeline cache
 
 **What happens on the first launch.** This is upstream's mechanism; this repository does not change it. Three
@@ -747,13 +807,40 @@ Ordered by how much they affect play.
 | one memory-mapping call stalling | calls of 201–304 ms, frames of 251–392 ms |
 | CPU oversubscription in crowded scenes | frames of 104–116 ms |
 
-**7. Distant vegetation flickers.** To be fixed; cause being investigated.
-- Tree canopies flicker when they are far away, bushes at medium distance, and of nearby bushes only some; right at
-  the camera nothing does. It happens whether the player is standing or moving.
-- The player reports it has been there since long before this fork's additions.
-- The cause is unknown, and there are no measurements yet.
+**7. Distant vegetation flickered.** Fixed, with a switch you must point at your title's cull program (8.8).
+- Tree canopies flickered when far away, bushes at medium distance, standing or moving. The player had seen
+  it since long before this fork's additions.
+- The cause, as far as the fix shows: the title's vegetation cull is an indirect compute dispatch whose group
+  count GPU passes earlier in the frame write. When those passes were in the same command buffer as the dispatch,
+  it read a stale count, and in random frames its draws got no geometry.
+- The fix: `MACBOX_DRAIN_BEFORE` commits the command buffer just before that dispatch. In one run of about 5
+  minutes nothing flickered any more, at about one cut and 0.09 ms of CPU a frame, with no GPU errors. That run
+  had 27.8 fps and GPU 32.9 ms a frame, measured with the interior-lighting fix off; with it on the GPU time is
+  about 7 ms higher, see 8.7.
+- Caveats: one run, with no run without the switch that night (the flicker had been in every earlier run from the
+  same save). The value names a compute program of your title and is not shipped; you find it with the log helper
+  (8.8). Jitter sign, LOD bias, frame interpolation, the spatial upscaler and two compute-ordering switches were
+  tried first and did not help.
 
-**8. Interior lighting.** Fixed (8.7); some open points.
+**8. Part of the picture looks out of focus while the camera stands still.** Worked around, not fixed.
+- By the player's account: a focus-like blur over part of the picture, indoors and outdoors, while the camera
+  stands still; it goes away when the camera is moved. Held in the centre of the screen for 5 seconds, the blurred
+  area did not sharpen by itself (one run).
+- **The workaround, as played:** upstream's `MACBOX_SKIP_PIPELINES`, pointed at the pixel shader of the **final
+  composite** of the title's depth-of-field effect. Its draws are dropped. With it, the picture was sharp (one
+  run, by the player's account). GPU time was 42.2 ms a frame with it against 45.6 ms without; both runs had heavy
+  background load, so there is no frame-rate claim.
+- **What it costs:** no depth of field at all, also where the title uses it on purpose.
+- **Your value.** Skip only the effect's final composite; skipping its earlier passes was not tried and may leave
+  the composite reading stale targets. The 16-digit hash belongs to your title, so none ships; `play.sh` takes it
+  from your environment: `MACBOX_SKIP_PIPELINES=<hash> ./play.sh`. Finding it needs your own tools: on the Metal
+  path this tree logs each shader's hash once, when it is translated (`shader translated stage=... hash=...`),
+  but nothing that says which pass a pixel shader draws.
+- **Suspected cause, not verified:** the focus distance moves towards its target by a time step each frame; if
+  that step reaches the GPU as 0 on this layer, the focus never moves. The real fix, a correct time step, is open.
+- Tried before, did not help: `MACBOX_NO_DEPTH_WRITE` for the letterbox-bar shader.
+
+**9. Interior lighting.** Fixed (8.7); some open points.
 - Interiors are no longer too dark. The cause: the ray-traced lighting got address 0 for the scene structure, so
   every ray missed.
 - The fix is upstream PR #53 by Jay Jay Bos (JayyBG). This fork adds its switch (`MACBOX_BVH_ADDRESS`, on in
@@ -769,7 +856,7 @@ Ordered by how much they affect play.
   - a green tint on a character and a window at night was reported upstream on the pull request; its fixes are not
     in this build, and it was not looked for here.
 
-**9. Getting stuck in swimming pools.** A gameplay bug: when the player's character enters a swimming pool (a pool
+**10. Getting stuck in swimming pools.** A gameplay bug: when the player's character enters a swimming pool (a pool
 specifically, not open water), the character tends to get stuck and loses health.
 - Reported by the player; not investigated; cause unknown; no measurements.
 - The player saw it before this fork's additions existed, on builds without them, so it is not caused by them.
@@ -781,6 +868,10 @@ specifically, not open water), the character tends to get stuck and loses health
   [`docs/title-build-data.md`](docs/title-build-data.md). Examples with made-up values are in
   `examples/diag-map-sites.txt` (for `MACBOX_DIAG_MAP_SITES`) and `examples/title-hooks.txt` (for
   `MACBOX_TITLE_HOOKS_SPEC`). Everything except these measurements works without the file.
+- No value for `MACBOX_DRAIN_BEFORE` (8.8): it names one of a title's compute programs. You find yours with the log
+  helper and pass it from your environment; without it, everything works except the vegetation fix.
+- No value for `MACBOX_SKIP_PIPELINES` (section 12, item 8): it names a title's shader. Without it, everything works
+  and the blur of item 8 stays.
 
 ## 14. Credits and licence
 
@@ -790,5 +881,7 @@ specifically, not open water), the character tends to get stuck and loses health
   - PR #98: Nick Spreen (yspreen);
   - PR #53 (interior lighting, behind this fork's switch): Jay Jay Bos (JayyBG);
   - issue #66: reported by maaalrey; the issue credits the fix to zeex64.
+- **The vegetation fix (8.8):** the idea and the shape of the command follow WinMac's `WINMAC_DRAIN_BEFORE`; the
+  code was written for this tree.
 - **Licence:** GPL-3.0-or-later. See `LICENSE` and [`docs/provenance.md`](docs/provenance.md), which has a dated
   entry for this fork's modifications of upstream `5558f45`.

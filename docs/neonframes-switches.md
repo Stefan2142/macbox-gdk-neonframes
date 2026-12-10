@@ -2,7 +2,8 @@
 
 Every environment variable this fork adds on top of upstream `5558f45` and the base pull requests. Upstream's own
 switches, and those of the base pull requests (#85 audio, #92 view pruning and clean verify, #98 `MACBOX_METAL_TEX_HEAPS`),
-are in `docs/macos.md` and are not repeated here. `README.md` section 5 lists what `play.sh` sets.
+are in `docs/macos.md` and are not repeated here; that includes `MACBOX_SKIP_PIPELINES`, which `play.sh` passes
+from your environment (README section 12, item 8). `README.md` section 5 lists what `play.sh` sets.
 
 **Untested values.** Every switch is off (or inert) unless set. Values other than the played ones are **untested
 unless the "Tested values" column says otherwise**. "Played" means the value in `play.sh`; "—" means it is not set
@@ -27,6 +28,28 @@ over those 5 seconds:
 | `covered` | roots already named |
 | `cut` | pages that left a structure naming because their memory was unmapped |
 | `miss` | pages shaders touched through the page table and found unnamed, and 256 MiB regions with no page block at all: memory shaders still cannot read (any shader, not only ray tracing) |
+
+## Commit before a compute program's indirect dispatch (README 8.8)
+
+| Name | Code default | Played | What it does | Tested values |
+|---|---|---|---|---|
+| `MACBOX_DRAIN_BEFORE` | off | the title's cull program with `:cut`; yours from your environment (no value ships) | `<hash prefix>[,<hash prefix>...][:cut\|:wait]`. Before each indirect dispatch of a compute program whose shader hash (as in `shader translated` log lines) starts with one of the prefixes (4 to 16 hex digits), the command buffer being filled is committed and encoding goes on in a new one. `:cut` (the default) does not wait; `:wait` also waits until the GPU has finished the committed one. Entries that are not 4 to 16 hex digits are left out with a warning; an unknown mode turns the switch off. Direct dispatches are never touched | one prefix with `:cut` in one run of about 5 minutes; `:wait` not played |
+| `MACBOX_DRAIN_BEFORE_LOG` | off | — (`play.sh` turns it on only with `DRAIN_LOG=1`) | log only, for finding the value: just before each frame summary, a `MACBOX_DRAIN_BEFORE_LOG:` line with the compute programs that had indirect dispatches, as `<hash> <dispatches/frame> (counted <of them with a count buffer>)`: first every program at 4 or fewer per frame (up to 32), then the 8 most dispatched. Takes a lock on every indirect dispatch | used to find the played value |
+
+With `MACBOX_DRAIN_BEFORE` set, the 5-second `metal frame summary` line ends in
+`drain=[on hashes=<prefixes> n= cut|wait ms= empty= recorded=]`, per frame over those 5 seconds:
+
+| Field | What it counts |
+|---|---|
+| `hashes` | the prefixes in use |
+| `n` | drains the Metal bridge carried out |
+| `cut` / `wait` | the mode |
+| `ms` | CPU time spent in them: ending the encoders, the residency commit, the commit, a new command buffer and, with `:wait`, the wait |
+| `empty` | drains with nothing encoded since the last commit (nothing was committed) |
+| `recorded` | only when it differs from `n`: drains recorded into lists (lists dropped, or submitted in the next window) |
+
+A drain's residency commit is booked under its own path, `d`, in the `res=[...]` fields of the long-frame line and
+the frame summary. The `:wait` wait is not booked in the `sw.batch.commit.*` timers; it is in `ms` above.
 
 ## Residency updates (README 8.2)
 

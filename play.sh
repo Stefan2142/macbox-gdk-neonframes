@@ -94,6 +94,27 @@ unset MACBOX_XMEM_WS_WALK
 export MACBOX_BVH_ADDRESS="${MACBOX_BVH_ADDRESS:-1}"
 # Never from your shell: MACBOX_BVH_MISS=1 makes every ray miss (and translates every shader again); the builder stays at run.sh's default (1).
 unset MACBOX_BVH_MISS MACBOX_BVH_BUILDER
+# 8.8 distant vegetation: commit the command buffer before the cull's indirect dispatch. The value names a compute
+# program of YOUR title, so none ships here (README 8.8 says how to find it); it comes from your environment:
+# MACBOX_DRAIN_BEFORE=<hash prefix> ./play.sh
+if [ -n "${MACBOX_DRAIN_BEFORE:-}" ]; then
+    export MACBOX_DRAIN_BEFORE
+else
+    unset MACBOX_DRAIN_BEFORE
+    echo "play.sh: note: MACBOX_DRAIN_BEFORE is not set; distant vegetation may flicker (README 8.8)" >&2
+fi
+# Its log-only helper takes a lock on every indirect dispatch: never from your shell, only for a run started with
+# DRAIN_LOG=1 ./play.sh
+if [ "${DRAIN_LOG:-0}" = 1 ]; then export MACBOX_DRAIN_BEFORE_LOG=1; else unset MACBOX_DRAIN_BEFORE_LOG; fi
+# Blur while the camera stands still (README section 12, item 8), worked around: upstream's MACBOX_SKIP_PIPELINES
+# pointed at the title's depth-of-field composite (no depth of field at all then). The 16-digit pixel shader hash
+# belongs to YOUR title, so none ships; it comes from your environment: MACBOX_SKIP_PIPELINES=<hash> ./play.sh
+if [ -n "${MACBOX_SKIP_PIPELINES:-}" ]; then
+    export MACBOX_SKIP_PIPELINES
+else
+    unset MACBOX_SKIP_PIPELINES
+    echo "play.sh: note: MACBOX_SKIP_PIPELINES is not set; part of the picture may stay out of focus while the camera stands still (README section 12, item 8)" >&2
+fi
 
 # --- instrumentation (README section 7), as played ------------------------------------------------------------------
 # Stopwatch timers and gap tracker: on (with MACBOX_METAL_STATS=1).

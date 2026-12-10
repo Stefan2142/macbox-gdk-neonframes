@@ -1,9 +1,11 @@
 # Data tied to a title build
 
-Two diagnostics read their per-build data from files outside the source tree.
-Data tied to a specific title build is not part of this repository. This page
-describes the two file formats; `examples/` holds one example of each, with
-made-up values. Everything except these measurements works without the files.
+Two diagnostics read their per-build data from files outside the source tree,
+and two switches take per-title values from the environment. Data tied to a
+specific title build is not part of this repository. This page describes the
+two file formats and the values; `examples/` holds one example of each file,
+with made-up values. Everything except these measurements and those two
+fixes works without them.
 
 ## Call-site table: `MACBOX_DIAG_MAP_SITES=<file>`
 
@@ -51,3 +53,30 @@ hook <name> entry|call <rva> <bytes hex> [every=F/P] [when=<field>] <field>=<exp
   `crates/gdk-loader/src/title_hooks.rs`.
 
 Example: [`examples/title-hooks.txt`](../examples/title-hooks.txt).
+
+## Commit before a compute program: `MACBOX_DRAIN_BEFORE=<value>`
+
+A value, not a file: the start of the shader hash of one or more of the
+title's compute programs (README 8.8). It names a program of one title
+build, so no value ships; `play.sh` takes it from your environment:
+
+```sh
+MACBOX_DRAIN_BEFORE=0123abcd ./play.sh     # a made-up value
+```
+
+- Format: `<4 to 16 hex digits>[,...][:cut|:wait]`; `:cut` is the default.
+- The hashes are those of the `shader translated` log lines. How to find the
+  program: README 8.8, with the log-only helper (`DRAIN_LOG=1 ./play.sh`).
+- A title update that changes the program changes its hash, and the value
+  has to be found again.
+
+## Skipping a shader: `MACBOX_SKIP_PIPELINES=<hash>,...`
+
+Upstream's switch (`docs/macos.md`): pipelines with these shaders (full
+16-digit hashes) get no host pipeline, and their draws are dropped.
+`play.sh` takes it from your environment, for the depth-of-field workaround
+of README section 12, item 8; no hash ships:
+
+```sh
+MACBOX_SKIP_PIPELINES=0123456789abcdef ./play.sh     # a made-up value
+```
