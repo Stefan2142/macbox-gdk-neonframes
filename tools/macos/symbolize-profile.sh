@@ -15,7 +15,7 @@ set -eu
 report=$1
 exe=${2:-${0:A:h:h:h}/target/x86_64-pc-windows-gnullvm/release/gdk-run.exe}
 module=${PROFILE_MODULE:-gdk-run.exe}
-llvm=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
+llvm=${LLVM_BIN:-${HOMEBREW_PREFIX:-$(brew --prefix)}/opt/llvm/bin}
 [[ -x $llvm/llvm-symbolizer && -x $llvm/llvm-readobj ]] || { print -u2 "symbolize-profile.sh: no llvm-symbolizer in $llvm (brew install llvm, or set LLVM_BIN)"; exit 2; }
 [[ -f $exe ]] || { print -u2 "symbolize-profile.sh: no $exe"; exit 2; }
 [[ -f $report ]] || { print -u2 "symbolize-profile.sh: no $report"; exit 2; }
