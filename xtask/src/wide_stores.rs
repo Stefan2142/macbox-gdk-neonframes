@@ -159,8 +159,21 @@ fn noted_target(text: &str) -> Option<u64> {
 }
 
 pub(crate) fn run(image: &Path) -> Result<()> {
-    let objdump = ["llvm-objdump", "/opt/homebrew/opt/llvm/bin/llvm-objdump"]
-        .into_iter()
+    // Homebrew's llvm is keg-only, so also look under `brew --prefix llvm`.
+    let brew_llvm = Command::new("brew")
+        .args(["--prefix", "llvm"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            format!(
+                "{}/bin/llvm-objdump",
+                String::from_utf8_lossy(&o.stdout).trim()
+            )
+        });
+    let objdump = std::iter::once("llvm-objdump".to_owned())
+        .chain(brew_llvm)
         .find(|o| {
             Command::new(o)
                 .arg("--version")

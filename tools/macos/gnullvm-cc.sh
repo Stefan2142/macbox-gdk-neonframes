@@ -4,10 +4,11 @@
 # relies on. Homebrew has no llvm-mingw, so this drives Homebrew clang and lld
 # against the Homebrew mingw-w64 runtime, and MinGW's libgcc_eh stands in for
 # LLVM's libunwind (both export the same _Unwind_* functions).
-M="${MINGW_PREFIX:-/opt/homebrew/opt/mingw-w64/toolchain-x86_64}"
+BREW="${HOMEBREW_PREFIX:-$(brew --prefix)}"
+M="${MINGW_PREFIX:-$BREW/opt/mingw-w64/toolchain-x86_64}"
 GCC_LIB="$(ls -d "$M"/lib/gcc/x86_64-w64-mingw32/* | tail -n 1)"
-LLVM="${LLVM_PREFIX:-/opt/homebrew/opt/llvm}"
-LLD="${LLD_PREFIX:-/opt/homebrew/opt/lld}"
+LLVM="${LLVM_PREFIX:-$BREW/opt/llvm}"
+LLD="${LLD_PREFIX:-$BREW/opt/lld}"
 args=""
 for a in "$@"; do
     case "$a" in

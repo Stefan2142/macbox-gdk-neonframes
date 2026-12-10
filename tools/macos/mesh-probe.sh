@@ -13,7 +13,7 @@ set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # Homebrew's rustup is keg-only (see test-wine.sh).
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2> /dev/null)}/opt/rustup/bin:$PATH"
 WINE="${WINE:-$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "set WINE to a wine binary with D3DMetal" >&2; exit 1; }
 TARGET=x86_64-pc-windows-gnullvm
