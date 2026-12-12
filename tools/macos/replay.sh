@@ -17,7 +17,7 @@ ROOT="$PWD"
 if [ -z "${WINE:-}" ] && [ -x "$ROOT/target/wine-cx/bin/wine" ]; then
     WINE="$ROOT/target/wine-cx/bin/wine"
 fi
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2> /dev/null)}/opt/rustup/bin:$PATH"
 WINE="${WINE:-$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine}"
 [ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh first" >&2; exit 1; }
 [ $# -ge 1 ] || { echo "usage: tools/macos/replay.sh <capture folder> [replay arguments]" >&2; exit 1; }

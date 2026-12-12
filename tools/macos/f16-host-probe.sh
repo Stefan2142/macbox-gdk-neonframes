@@ -10,7 +10,7 @@ set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # Homebrew's rustup is keg-only (see test-wine.sh).
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2> /dev/null)}/opt/rustup/bin:$PATH"
 if [[ -z "${WINE:-}" ]]; then
     for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/macbox-gdk/target/wine-cx/bin/wine"; do
         [[ -x "$wine" ]] && { WINE="$wine"; break; }

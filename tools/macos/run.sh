@@ -16,7 +16,7 @@ set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 TARGET=x86_64-pc-windows-gnullvm
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2> /dev/null)}/opt/rustup/bin:$PATH"
 
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 winpath() {

@@ -28,20 +28,23 @@ fi
 
 # 2. Tools from Homebrew.
 BREW="$(brew --prefix)"
-wanted=(rustup llvm lld mingw-w64 bison flex pkgconf)
+wanted=(llvm lld mingw-w64 bison flex pkgconf)
 missing=()
 for f in $wanted; do brew list --formula "$f" > /dev/null 2>&1 || missing+=("$f"); done
 if (( ${#missing} )); then
   say "installing ${missing[*]} with Homebrew"
   # brew exits with an error when a post-install step fails, even if the
-  # formula itself installed (rustup's can fail on a completion link it may
-  # not write). Ask Homebrew what is installed instead of trusting the exit.
+  # formula itself installed. Ask Homebrew what is installed instead of
+  # trusting the exit.
   brew install "${missing[@]}" || true
   failed=()
   for f in $missing; do brew list --formula "$f" > /dev/null 2>&1 || failed+=("$f"); done
   (( ${#failed} == 0 )) || die "Homebrew could not install ${failed[*]}. See its output above, fix that and run ./setup.sh again"
 fi
+# rustup is not installed here: bring your own (https://rustup.rs or
+# Homebrew's). Homebrew's is keg-only, so put it first when it is there.
 export PATH="$BREW/opt/rustup/bin:$PATH"
+command -v rustup > /dev/null || die "rustup is missing. Install it from https://rustup.rs and run ./setup.sh again"
 
 # 3. Rust with the Windows target MacBox is built for on a Mac.
 say "setting up Rust"

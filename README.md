@@ -192,7 +192,7 @@ differs, the text says so.
 
 This script is upstream's. Upstream says the first run takes about an hour. It does the following:
 
-- installs `rustup llvm lld mingw-w64 bison flex pkgconf` with Homebrew;
+- installs `llvm lld mingw-w64 bison flex pkgconf` with Homebrew (bring your own `rustup`);
 - installs the pinned Rust toolchain and the `x86_64-pc-windows-gnullvm` target;
 - builds the x86_64 libraries Wine needs (`tools/macos/build-deps.sh`);
 - downloads the CrossOver 26.3.0 sources and builds them with the patches in `tools/macos/patches/`

@@ -9,7 +9,7 @@ ROOT="$PWD"
 # Homebrew's rustup is keg-only, so another cargo, such as Homebrew's rust,
 # can come first on PATH. That one has no gnullvm standard library, and the
 # first build below fails. macbox.sh puts rustup first in the same way.
-export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+export PATH="${HOMEBREW_PREFIX:-$(brew --prefix 2> /dev/null)}/opt/rustup/bin:$PATH"
 # Unset, WINE is this checkout's own Wine (setup.sh builds it into
 # target/wine-cx), else the one behind the space-free link in the cache
 # folder (a checkout of its own that ran setup, such as a worktree's main
